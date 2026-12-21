@@ -1,0 +1,23 @@
+[package]
+name = "rusty-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Filesystem engine for Rusty Explorer (Android)"
+
+[lib]
+name = "rusty_engine"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
