@@ -27,12 +27,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # ubuntu-24.04 runners ship with the Android SDK (ANDROID_HOME) and sdkmanager on PATH.
+      # ubuntu-24.04 runners ship with the Android SDK at ANDROID_HOME; sdkmanager is not on PATH, so call it directly.
       - name: Install SDK platform, build-tools and NDK
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME}"
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;${NDK_VERSION}"
+          SDKM=$(ls -d "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
+          echo "Using ${SDKM}"
+          yes | "${SDKM}" --licenses > /dev/null || true
+          "${SDKM}" "platforms;android-36" "build-tools;36.0.0" "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Install Rust with Android targets
@@ -103,8 +104,9 @@ jobs:
       - name: Install SDK and NDK
         if: steps.secrets.outputs.present == 'true'
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;${NDK_VERSION}"
+          SDKM=$(ls -d "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
+          yes | "${SDKM}" --licenses > /dev/null || true
+          "${SDKM}" "platforms;android-36" "build-tools;36.0.0" "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         if: steps.secrets.outputs.present == 'true'
