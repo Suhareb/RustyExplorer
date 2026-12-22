@@ -19,3 +19,6 @@ fun formatSize(bytes: Long, locale: Locale = Locale.getDefault()): String {
 
 fun formatDate(millis: Long): String =
     if (millis <= 0L) "" else DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(millis))
+
+fun formatDateTime(millis: Long): String =
+    if (millis <= 0L) "" else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(millis))

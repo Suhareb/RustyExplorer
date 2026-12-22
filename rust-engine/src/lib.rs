@@ -7,6 +7,9 @@
 
 pub mod fs;
 pub mod hash;
+pub mod jobs;
+pub mod ops;
+pub mod search;
 
 // Compiled on every target so host `cargo test` also type-checks the JNI bridge.
 mod bridge;

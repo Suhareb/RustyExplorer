@@ -1,7 +1,7 @@
 //! Directory listing and safe file copy.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -13,7 +13,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn code(self) -> char {
+    pub fn code(self) -> char {
         match self {
             Kind::Dir => 'd',
             Kind::File => 'f',
@@ -30,36 +30,40 @@ pub struct Entry {
     pub modified_ms: i64,
 }
 
+/// Builds an [`Entry`] from a directory item without following symlinks.
+pub fn entry_from(item: &fs::DirEntry) -> Option<Entry> {
+    let md = item.metadata().ok()?;
+    let ft = md.file_type();
+    let kind = if ft.is_symlink() {
+        Kind::Symlink
+    } else if ft.is_dir() {
+        Kind::Dir
+    } else {
+        Kind::File
+    };
+    let modified_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some(Entry {
+        name: item.file_name().to_string_lossy().into_owned(),
+        kind,
+        size: if kind == Kind::File { md.len() } else { 0 },
+        modified_ms,
+    })
+}
+
 /// Lists a directory. Symlinks are reported as symlinks and never followed.
 /// Directories sort first, then names case-insensitively.
 pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for item in fs::read_dir(path)? {
         let item = item?;
-        let md = match item.metadata() {
-            Ok(m) => m,
-            Err(_) => continue, // vanished or unreadable entry
-        };
-        let ft = md.file_type();
-        let kind = if ft.is_symlink() {
-            Kind::Symlink
-        } else if ft.is_dir() {
-            Kind::Dir
-        } else {
-            Kind::File
-        };
-        let modified_ms = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        out.push(Entry {
-            name: item.file_name().to_string_lossy().into_owned(),
-            kind,
-            size: if kind == Kind::File { md.len() } else { 0 },
-            modified_ms,
-        });
+        if let Some(e) = entry_from(&item) {
+            out.push(e);
+        }
     }
     out.sort_by(|a, b| {
         let ad = a.kind == Kind::Dir;
@@ -71,7 +75,7 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-fn escape(s: &str) -> String {
+pub fn escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -80,6 +84,30 @@ fn escape(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Reverses [`escape`].
+pub fn unescape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('t') => o.push('\t'),
+                Some('n') => o.push('\n'),
+                Some('r') => o.push('\r'),
+                Some('\\') => o.push('\\'),
+                Some(other) => {
+                    o.push('\\');
+                    o.push(other);
+                }
+                None => o.push('\\'),
+            }
+        } else {
+            o.push(c);
         }
     }
     o
@@ -107,6 +135,18 @@ pub fn encode(entries: &[Entry]) -> String {
 /// then renamed into place. Refuses to overwrite unless `overwrite` is true.
 /// Returns the number of bytes copied.
 pub fn copy_file_atomic(src: &Path, dst: &Path, overwrite: bool) -> io::Result<u64> {
+    copy_file_with(src, dst, overwrite, &mut |_| true)
+}
+
+/// Same as [`copy_file_atomic`], reporting each chunk's size to `progress`.
+/// If `progress` returns `false` the copy is aborted, the temp file removed
+/// and an `Interrupted` error ("cancelled") returned.
+pub fn copy_file_with(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> io::Result<u64> {
     let src_md = fs::metadata(src)?;
     if !src_md.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "source is not a regular file"));
@@ -132,20 +172,80 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, overwrite: bool) -> io::Result<u
     let tmp = parent.join(format!(".{}.rusty-part", file_name.to_string_lossy()));
 
     let result = (|| -> io::Result<u64> {
-        let mut reader = BufReader::with_capacity(256 * 1024, File::open(src)?);
-        let file = File::create(&tmp)?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        let n = io::copy(&mut reader, &mut writer)?;
+        let mut reader = File::open(src)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp)?);
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            writer.write_all(&buf[..n])?;
+            total += n as u64;
+            if !progress(n as u64) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+        }
         writer.flush()?;
         writer.get_ref().sync_all()?;
+        if let Ok(m) = src_md.modified() {
+            let _ = writer.get_ref().set_modified(m);
+        }
         drop(writer);
         fs::rename(&tmp, dst)?;
-        Ok(n)
+        Ok(total)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Rejects names that are empty, `.`/`..`, contain `/` or NUL, or exceed 255 bytes.
+pub fn validate_name(name: &str) -> io::Result<()> {
+    let bad = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+        || name.len() > 255;
+    if bad {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Renames within the same folder. Never replaces an existing different item.
+/// Returns the new full path.
+pub fn rename_path(path: &Path, new_name: &str) -> io::Result<String> {
+    validate_name(new_name)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let target = parent.join(new_name);
+    if fs::symlink_metadata(&target).is_ok() {
+        let same = match (fs::canonicalize(path), fs::canonicalize(&target)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "an item with that name already exists"));
+        }
+    }
+    fs::rename(path, &target)?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+/// Creates one new folder inside `parent`. Fails if the name is taken.
+pub fn create_folder(parent: &Path, name: &str) -> io::Result<String> {
+    validate_name(name)?;
+    let target = parent.join(name);
+    fs::create_dir(&target)?;
+    Ok(target.to_string_lossy().into_owned())
 }
 
 /// Reads up to `buf.len()` bytes, retrying on interruption. Helper for tests.
@@ -252,6 +352,46 @@ mod tests {
     fn copy_rejects_directory_source() {
         let d = tempdir().unwrap();
         assert!(copy_file_atomic(d.path(), &d.path().join("x"), false).is_err());
+    }
+
+    #[test]
+    fn rename_validates_and_never_clobbers() {
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("a"), b"1").unwrap();
+        fs::write(d.path().join("b"), b"2").unwrap();
+        assert!(rename_path(&d.path().join("a"), "b").is_err());
+        assert!(rename_path(&d.path().join("a"), "x/y").is_err());
+        assert!(rename_path(&d.path().join("a"), "..").is_err());
+        assert!(rename_path(&d.path().join("a"), "").is_err());
+        let n = rename_path(&d.path().join("a"), "c").unwrap();
+        assert!(n.ends_with("/c"));
+        assert_eq!(fs::read(d.path().join("b")).unwrap(), b"2");
+    }
+
+    #[test]
+    fn create_folder_fails_when_taken() {
+        let d = tempdir().unwrap();
+        create_folder(d.path(), "new").unwrap();
+        assert!(create_folder(d.path(), "new").is_err());
+        assert!(create_folder(d.path(), "a/b").is_err());
+    }
+
+    #[test]
+    fn cancelled_copy_leaves_nothing() {
+        let d = tempdir().unwrap();
+        let src = d.path().join("s");
+        fs::write(&src, vec![1u8; 2_000_000]).unwrap();
+        let dst = d.path().join("d");
+        let e = copy_file_with(&src, &dst, false, &mut |_| false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert!(!dst.exists());
+        assert!(!d.path().join(".d.rusty-part").exists());
+    }
+
+    #[test]
+    fn escape_roundtrip() {
+        let s = "a\tb\\c\nd\te";
+        assert_eq!(unescape(&escape(s)), s);
     }
 
     #[test]

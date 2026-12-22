@@ -45,4 +45,73 @@ object EngineCodec {
             )
         }.toList()
     }
+
+    fun escape(s: String): String {
+        if (s.none { it == '\\' || it == '\t' || it == '\n' || it == '\r' }) return s
+        val o = StringBuilder(s.length + 8)
+        for (c in s) when (c) {
+            '\\' -> o.append("\\\\")
+            '\t' -> o.append("\\t")
+            '\n' -> o.append("\\n")
+            '\r' -> o.append("\\r")
+            else -> o.append(c)
+        }
+        return o.toString()
+    }
+
+    fun joinPaths(paths: List<String>): String = paths.joinToString("\n") { escape(it) }
+
+    fun parseOpPoll(raw: String): OpProgress {
+        var p = OpProgress()
+        val errors = ArrayList<String>()
+        val warnings = ArrayList<String>()
+        for (line in raw.lineSequence()) {
+            when {
+                line.startsWith("H\t") -> {
+                    val f = line.split('\t')
+                    if (f.size >= 9) {
+                        p = p.copy(
+                            finished = f[1] == "1",
+                            cancelled = f[2] == "1",
+                            bytesDone = f[3].toLongOrNull() ?: 0L,
+                            bytesTotal = f[4].toLongOrNull() ?: 0L,
+                            files = f[5].toLongOrNull() ?: 0L,
+                            dirs = f[6].toLongOrNull() ?: 0L,
+                            skipped = f[7].toLongOrNull() ?: 0L,
+                            current = unescape(f[8]),
+                        )
+                    }
+                }
+                line.startsWith("E\t") -> errors += unescape(line.substring(2))
+                line.startsWith("W\t") -> warnings += unescape(line.substring(2))
+            }
+        }
+        return p.copy(errors = errors, warnings = warnings)
+    }
+
+    fun parseSearchPoll(raw: String): SearchBatch {
+        var done = false
+        var scanned = 0L
+        val hits = ArrayList<StorageEntry>()
+        for (line in raw.lineSequence()) {
+            if (line.isEmpty()) continue
+            val f = line.split('\t')
+            if (f[0] == "H" && f.size >= 3) {
+                done = f[1] == "1"
+                scanned = f[2].toLongOrNull() ?: 0L
+                continue
+            }
+            if (f.size != 4) continue
+            val path = unescape(f[0])
+            hits += StorageEntry(
+                name = path.substringAfterLast('/'),
+                id = path,
+                isDirectory = f[1] == "d",
+                isSymlink = f[1] == "l",
+                size = f[2].toLongOrNull() ?: 0L,
+                modifiedMillis = f[3].toLongOrNull() ?: 0L,
+            )
+        }
+        return SearchBatch(hits, done, scanned)
+    }
 }
