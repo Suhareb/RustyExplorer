@@ -65,6 +65,11 @@ fun HomeScreen(
             contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 12.dp + bottom),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (state.update.phase == UpdatePhase.AVAILABLE && state.update.release != null) {
+                item {
+                    UpdateBanner(state.update.release.version) { vm.setDestination(Destination.SETTINGS) }
+                }
+            }
             if (!state.hasAccess) item { AccessCard(onRequestAccess) }
             item { SectionTitle("Storage") }
             items(state.roots, key = { it.path }) { r -> StorageCard(r) { vm.openPath(r.path) } }
@@ -122,6 +127,19 @@ private fun SectionTitle(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(top = 6.dp),
     )
+}
+
+@Composable
+private fun UpdateBanner(version: String, onOpen: () -> Unit) {
+    Surface(onClick = onOpen, color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.medium) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Update available", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Text("Version $version is ready to download", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+            TextButton(onClick = onOpen) { Text("View") }
+        }
+    }
 }
 
 @Composable

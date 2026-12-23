@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.suhareb.rustyexplorer.core.filesystem.EngineCodec
@@ -25,6 +26,10 @@ data class Prefs(
     val showHidden: Boolean = false,
     val favourites: List<String> = emptyList(),
     val recents: List<String> = emptyList(),
+    val autoUpdateCheck: Boolean = true,
+    val lastUpdateCheck: Long = 0L,
+    /** "owner/name" of the GitHub repository to update from; empty = the one this build came from. */
+    val updateRepo: String = "",
 )
 
 class PrefsRepository(private val context: Context) {
@@ -37,6 +42,9 @@ class PrefsRepository(private val context: Context) {
         val showHidden = booleanPreferencesKey("show_hidden")
         val favourites = stringPreferencesKey("favourites")
         val recents = stringPreferencesKey("recents")
+        val autoUpdate = booleanPreferencesKey("auto_update_check")
+        val lastUpdate = longPreferencesKey("last_update_check")
+        val updateRepo = stringPreferencesKey("update_repo")
     }
 
     val flow: Flow<Prefs> = context.dataStore.data
@@ -53,6 +61,9 @@ class PrefsRepository(private val context: Context) {
                 showHidden = p[K.showHidden] ?: false,
                 favourites = decodeList(p[K.favourites]),
                 recents = decodeList(p[K.recents]),
+                autoUpdateCheck = p[K.autoUpdate] ?: true,
+                lastUpdateCheck = p[K.lastUpdate] ?: 0L,
+                updateRepo = p[K.updateRepo] ?: "",
             )
         }
 
@@ -74,6 +85,10 @@ class PrefsRepository(private val context: Context) {
         val cur = decodeList(it[K.recents])
         it[K.recents] = encodeList((listOf(path) + cur.filter { p -> p != path }).take(MAX_RECENTS))
     }
+
+    suspend fun setAutoUpdateCheck(v: Boolean) = context.dataStore.edit { it[K.autoUpdate] = v }
+    suspend fun setLastUpdateCheck(t: Long) = context.dataStore.edit { it[K.lastUpdate] = t }
+    suspend fun setUpdateRepo(r: String) = context.dataStore.edit { it[K.updateRepo] = r.trim() }
 
     suspend fun clearRecents() = context.dataStore.edit { it[K.recents] = "" }
 

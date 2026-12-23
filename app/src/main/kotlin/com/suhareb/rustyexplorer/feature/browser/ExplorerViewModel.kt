@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.suhareb.rustyexplorer.BuildConfig
 import com.suhareb.rustyexplorer.core.filesystem.ConflictPolicy
 import com.suhareb.rustyexplorer.core.filesystem.FileJob
 import com.suhareb.rustyexplorer.core.filesystem.FileJobs
@@ -16,6 +17,15 @@ import com.suhareb.rustyexplorer.core.storage.SafStorageProvider
 import com.suhareb.rustyexplorer.core.storage.ShizukuStorageProvider
 import com.suhareb.rustyexplorer.core.storage.StorageEntry
 import com.suhareb.rustyexplorer.core.storage.StorageProvider
+import com.suhareb.rustyexplorer.core.storage.isRestrictedPath
+import com.suhareb.rustyexplorer.core.update.UpdateManager
+import com.suhareb.rustyexplorer.core.update.Versions
+import com.suhareb.rustyexplorer.core.filesystem.RustEngine
+import com.suhareb.rustyexplorer.shizuku.SHIZUKU_NEEDED
+import com.suhareb.rustyexplorer.shizuku.ShizukuManager
+import android.os.ParcelFileDescriptor
+import java.io.IOException
+import kotlinx.coroutines.flow.first
 import com.suhareb.rustyexplorer.data.Prefs
 import com.suhareb.rustyexplorer.data.PrefsRepository
 import com.suhareb.rustyexplorer.data.StorageAccess
@@ -60,6 +70,8 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
     private var activeJob: FileJob? = null
     private var analysisJob: Job? = null
     private var dupeJob: Job? = null
+    private var updateJob: Job? = null
+    private val updater = UpdateManager(app)
 
     init {
         val roots = StorageRoots.detect(app)
@@ -73,12 +85,32 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             prefs.map { it.recents }.distinctUntilChanged().collect { refreshRecents(it) }
         }
+        ShizukuManager.init(app)
+        viewModelScope.launch {
+            ShizukuManager.state.collect { sz ->
+                val wasReady = _state.value.shizuku.ready
+                _state.update { it.copy(shizuku = sz) }
+                if (sz.ready != wasReady) {
+                    // Android/data and Android/obb listings depend on Shizuku: reload them when it changes.
+                    _state.value.tabs.filter { isRestrictedPath(it.location) }.forEach { loadTab(it.id) }
+                }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { RustEngine.version() }.onSuccess { v -> _state.update { it.copy(engineVersion = v) } }
+        }
+        viewModelScope.launch {
+            val p = repo.flow.first()
+            val due = System.currentTimeMillis() - p.lastUpdateCheck > 12 * 3_600_000L
+            if (p.autoUpdateCheck && due && updateRepoSlug(p).isNotBlank()) checkForUpdates(manual = false)
+        }
     }
 
     // ---- lifecycle -----------------------------------------------------------------------
 
     /** Called when the app returns to the foreground (e.g. after the permission screen). */
     fun onResume() {
+        ShizukuManager.refresh()
         val has = StorageAccess.hasAll(getApplication<Application>())
         val changed = has != _state.value.hasAccess
         _state.update { it.copy(hasAccess = has) }
@@ -190,7 +222,7 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             }
             navigate(tab.id, crumbs)
         } else if (tab.canModify) {
-            openAny(entry.id)
+            if (isRestrictedPath(entry.id)) openRestrictedFile(entry.id) else openAny(entry.id)
         } else {
             showMessage("Opening files from granted folders isn't supported yet.")
         }
@@ -284,7 +316,11 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadTab(id: Long) {
         val tab = _state.value.tabs.firstOrNull { it.id == id } ?: return
-        val provider = providers.getValue(tab.providerId)
+        val provider = if (tab.providerId == DirectStorageProvider.ID && isRestrictedPath(tab.location)) {
+            providers.getValue(ShizukuStorageProvider.ID)
+        } else {
+            providers.getValue(tab.providerId)
+        }
         listJobs.remove(id)?.cancel()
         updateTab(id) { it.copy(loading = true, error = null) }
         listJobs[id] = viewModelScope.launch {
@@ -336,6 +372,10 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
     fun openSearch() {
         val t = _state.value.tab ?: return
         if (!t.canModify) return
+        if (isRestrictedPath(t.location)) {
+            showMessage("Search isn't available in Android/data and Android/obb yet")
+            return
+        }
         updateTab(t.id) { it.copy(search = SearchSpec(), results = emptyList(), selection = emptySet()) }
     }
 
@@ -419,7 +459,7 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
-            val existing = direct.list(tab.location).getOrNull()?.map { it.name }?.toSet().orEmpty()
+            val existing = (if (isRestrictedPath(tab.location)) providers.getValue(ShizukuStorageProvider.ID) else direct).list(tab.location).getOrNull()?.map { it.name }?.toSet().orEmpty()
             val conflicts = clip.paths.map { File(it).name }.filter { it in existing }
             if (conflicts.isEmpty()) {
                 startOp(if (clip.move) OpKind.MOVE else OpKind.COPY, clip.paths, tab.location, ConflictPolicy.SKIP)
@@ -551,7 +591,7 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun requestProperties() {
         val e = selectedEntries().singleOrNull() ?: return
-        _state.update { it.copy(dialog = DialogState.Properties(e, canHash = _state.value.tab?.canModify == true)) }
+        _state.update { it.copy(dialog = DialogState.Properties(e, canHash = _state.value.tab?.canModify == true && !isRestrictedPath(e.id))) }
     }
 
     fun shareSelection() {
@@ -773,6 +813,133 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- Shizuku ---------------------------------------------------------------------------------
+
+    fun refreshShizuku() = ShizukuManager.refresh()
+
+    fun requestShizukuPermission() = ShizukuManager.requestPermission()
+
+    fun openShizukuApp() {
+        val app = getApplication<Application>()
+        if (!ShizukuManager.launchShizukuApp(app)) ShizukuManager.openShizukuWebsite(app)
+    }
+
+    /** Files in Android/data can't be handed to other apps, so a copy is made in the app's cache first. */
+    private fun openRestrictedFile(path: String) {
+        viewModelScope.launch {
+            showMessage("Copying to a temporary file…")
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val svc = ShizukuManager.service() ?: throw IOException(SHIZUKU_NEEDED)
+                    val pfd = svc.openRead(path) ?: throw IOException("Could not open the file")
+                    val dir = File(getApplication<Application>().cacheDir, "shizuku").apply {
+                        mkdirs()
+                        listFiles()?.forEach { it.delete() }
+                    }
+                    val out = File(dir, File(path).name)
+                    ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                        out.outputStream().use { input.copyTo(it) }
+                    }
+                    out.path
+                }
+            }
+            result.onSuccess { openAny(it) }.onFailure { showMessage("Could not open the file: ${it.message}") }
+        }
+    }
+
+    // ---- self-update -----------------------------------------------------------------------------
+
+    private fun updateRepoSlug(p: Prefs = prefs.value): String = p.updateRepo.ifBlank { BuildConfig.UPDATE_REPO }
+
+    private fun setUpdate(u: UpdateUiState) = _state.update { it.copy(update = u) }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        val phase = _state.value.update.phase
+        if (phase == UpdatePhase.CHECKING || phase == UpdatePhase.DOWNLOADING) return
+        val slug = updateRepoSlug()
+        if (slug.isBlank()) {
+            if (manual) setUpdate(UpdateUiState(UpdatePhase.ERROR, message = "Enter the GitHub repository (owner/name) first."))
+            return
+        }
+        updateJob = viewModelScope.launch {
+            if (manual) setUpdate(UpdateUiState(UpdatePhase.CHECKING))
+            val result = updater.fetchLatest(slug)
+            val now = System.currentTimeMillis()
+            repo.setLastUpdateCheck(now)
+            result.fold(
+                onSuccess = { info ->
+                    when {
+                        info == null -> if (manual) {
+                            setUpdate(UpdateUiState(UpdatePhase.UP_TO_DATE, message = "No release has been published yet.", checkedAt = now))
+                        }
+                        Versions.isNewer(info.version, BuildConfig.VERSION_NAME) ->
+                            setUpdate(UpdateUiState(UpdatePhase.AVAILABLE, release = info, checkedAt = now))
+                        else -> if (manual) {
+                            setUpdate(UpdateUiState(UpdatePhase.UP_TO_DATE, message = "You have the latest version.", checkedAt = now))
+                        }
+                    }
+                },
+                onFailure = { if (manual) setUpdate(UpdateUiState(UpdatePhase.ERROR, message = it.message ?: it.toString())) },
+            )
+        }
+    }
+
+    /** Downloads the release APK, verifies it, then opens Android's install confirmation. */
+    fun downloadAndInstallUpdate() {
+        val info = _state.value.update.release ?: return
+        if (_state.value.update.phase == UpdatePhase.DOWNLOADING) return
+        setUpdate(UpdateUiState(UpdatePhase.DOWNLOADING, release = info, total = info.apkSize))
+        updateJob = viewModelScope.launch {
+            val r = updater.download(info) { done, total ->
+                _state.update { it.copy(update = it.update.copy(downloaded = done, total = total)) }
+            }
+            r.fold(
+                onSuccess = { file ->
+                    setUpdate(UpdateUiState(UpdatePhase.READY, release = info, file = file.path))
+                    installUpdate()
+                },
+                onFailure = {
+                    if (it is kotlinx.coroutines.CancellationException) {
+                        setUpdate(UpdateUiState(UpdatePhase.AVAILABLE, release = info))
+                    } else {
+                        setUpdate(UpdateUiState(UpdatePhase.ERROR, release = info, message = it.message ?: it.toString()))
+                    }
+                },
+            )
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateJob?.cancel()
+        _state.value.update.release?.let { setUpdate(UpdateUiState(UpdatePhase.AVAILABLE, release = it)) }
+    }
+
+    fun installUpdate() {
+        val u = _state.value.update
+        val file = u.file?.let { File(it) } ?: return
+        if (!file.exists()) {
+            setUpdate(u.copy(phase = UpdatePhase.ERROR, message = "The downloaded file is gone. Download it again."))
+            return
+        }
+        if (!updater.canInstall()) {
+            _effects.tryEmit(UiEffect.RequestInstallPermission)
+            showMessage("Allow installs from Rusty Explorer, then tap Install again")
+            return
+        }
+        try {
+            updater.install(file)
+        } catch (e: Exception) {
+            setUpdate(u.copy(phase = UpdatePhase.ERROR, message = "Could not start the install: ${e.message}"))
+        }
+    }
+
+    fun setAutoUpdateCheck(v: Boolean) { viewModelScope.launch { repo.setAutoUpdateCheck(v) } }
+
+    fun setUpdateRepo(slug: String) {
+        viewModelScope.launch { repo.setUpdateRepo(slug) }
+        setUpdate(UpdateUiState())
+    }
+
     // ---- preferences ----------------------------------------------------------------------
 
     fun setViewMode(m: ViewMode) { viewModelScope.launch { repo.setViewMode(m) } }
@@ -796,6 +963,7 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
         activeJob?.cancel()
         analysisJob?.cancel()
         dupeJob?.cancel()
+        updateJob?.cancel()
         super.onCleared()
     }
 

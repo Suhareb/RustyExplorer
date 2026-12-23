@@ -2,6 +2,7 @@ package com.suhareb.rustyexplorer.feature.browser
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
@@ -100,6 +101,9 @@ fun ExplorerScreen(vm: ExplorerViewModel = viewModel()) {
             when (e) {
                 is UiEffect.OpenFile -> if (!openWithOtherApp(context, e.path)) vm.showMessage("No app can open this file")
                 is UiEffect.Share -> if (!shareFiles(context, e.paths)) vm.showMessage("Could not share these files")
+                UiEffect.RequestInstallPermission -> context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                )
             }
         }
     }
@@ -145,6 +149,7 @@ fun ExplorerScreen(vm: ExplorerViewModel = viewModel()) {
                     Destination.RECENT -> RecentScreen(state, vm, compact, openMenu)
                     Destination.ANALYZER -> AnalyzerScreen(state, vm, compact, openMenu)
                     Destination.DUPLICATES -> DuplicatesScreen(state, vm, compact, openMenu)
+                    Destination.SETTINGS -> SettingsScreen(state, prefs, vm, compact, openMenu)
                 }
                 state.archive?.let { ArchiveScreen(it, vm) }
                 state.preview?.let { PreviewScreen(it, vm) }
@@ -193,6 +198,7 @@ private fun SidebarContent(
         NavItem(R.drawable.ic_history, "Recent", state.destination == Destination.RECENT) { onDestination(Destination.RECENT) }
         NavItem(R.drawable.ic_analytics, "Storage analysis", state.destination == Destination.ANALYZER) { onDestination(Destination.ANALYZER) }
         NavItem(R.drawable.ic_copy, "Duplicate finder", state.destination == Destination.DUPLICATES) { onDestination(Destination.DUPLICATES) }
+        NavItem(R.drawable.ic_settings, "Settings", state.destination == Destination.SETTINGS) { onDestination(Destination.SETTINGS) }
         HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
         SidebarLabel("Locations")
         state.roots.forEach { r -> NavItem(R.drawable.ic_folder_outline, r.label, false) { onOpenPath(r.path) } }

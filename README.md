@@ -6,7 +6,7 @@ breadcrumb bar) adapted for touch. License: MIT.
 
 <p align="center"><img src="assets/icon.png" width="96" alt="Rusty Explorer icon"></p>
 
-**Status: Phase 3 (advanced file management).** Everything listed under "What works" is implemented; everything
+**Status: Phase 4 (Shizuku) plus self-update.** Everything listed under "What works" is implemented; everything
 else in the roadmap is not, and the app has no buttons for it.
 
 ## What works
@@ -38,18 +38,24 @@ else in the roadmap is not, and the app has no buttons for it.
 - **Duplicate finder:** groups by size, then a 64 KiB prefix hash, then full SHA-256. It only reports; you choose what to delete,
   and the app refuses to delete every copy of a file.
 - **Bulk rename:** templates with `{n}`, `{n:3}`, `{name}`, `{ext}`, a live preview, collision checks, all-or-nothing apply.
+- **Shizuku (optional):** browse and manage `Android/data` and `Android/obb` (copy, move, rename, delete, new folder, open files).
+  Settings shows whether Shizuku is installed, running, authorised and connected, with setup steps and what is available.
+  It uses the official Shizuku API and a user service that runs the file operations in Shizuku's process. It handles Shizuku
+  stopping or the permission being revoked, and it does not offer other apps' private `/data/data` folders (those need root).
+  Archives, search and hashing are not available inside restricted folders yet.
+- **Self-update:** checks the latest GitHub release (automatically at most twice a day, or on demand), downloads the APK over HTTPS,
+  verifies it is this app, newer, and signed with the same key, then hands it to Android's installer, which asks you to confirm.
 - **Layout:** navigation drawer on phones, permanent sidebar from 840 dp wide.
-- **Storage providers:** Direct (Rust, needs "All files access") and SAF (read-only browsing of a folder you grant).
-  The Shizuku provider is a placeholder until Phase 4.
+- **Storage providers:** Direct (Rust, needs "All files access"), SAF (read-only browsing of a folder you grant) and Shizuku.
 
 Not yet implemented: dual-pane and a side preview panel on tablets, trash/undo, file operations inside SAF folders,
-Shizuku, network storage, transfers, settings screen, dynamic colour, Material 3 Expressive components.
+network storage (SMB/FTP/SFTP/WebDAV), folder upload and the Transfers screen, theme settings, dynamic colour, Material 3 Expressive components.
 
 ## Permissions
 
 "All files access" (`MANAGE_EXTERNAL_STORAGE`; classic storage permissions on Android 10 and older) is requested
 only when you tap **Grant access** on Home. Without it you can still browse folders you grant through the system
-picker. No network permission is requested.
+picker. The network permission is used only for the update check and download.
 
 ## Build
 
@@ -90,10 +96,29 @@ rust-engine/            Rust crate (cdylib + rlib), unit-tested on the host
 
 The spec's multi-module split is deferred until there is enough code to justify it.
 
+## Releases and self-update
+
+The in-app updater installs the latest **GitHub release**, and Android only accepts an update signed with the same key as the
+installed app. So releases must be signed with one fixed key. One-time setup:
+
+```
+keytool -genkeypair -v -keystore rusty.jks -alias rusty -keyalg RSA -keysize 4096 -validity 36500
+base64 -w0 rusty.jks        # copy the output
+```
+
+Add four repository secrets (Settings, Secrets and variables, Actions): `RUSTY_KEYSTORE_BASE64` (that output),
+`RUSTY_KEYSTORE_PASSWORD`, `RUSTY_KEY_ALIAS` (`rusty` above) and `RUSTY_KEY_PASSWORD`. Keep `rusty.jks` somewhere safe and never commit it:
+if it is lost, installed copies can no longer be updated.
+
+After that, every push to `main` or `master` builds a signed APK and publishes release `v0.4.<run number>`; the app finds it through
+the GitHub API (the repository must be public). The repository name is taken from the CI build automatically; for local builds set it in
+Settings. Debug APKs from CI are signed with a throwaway key and can't update in place: install the first signed release once
+(uninstall the debug build first), and updates work from then on.
+
 ## Shizuku
 
-Not implemented yet. Planned for Phase 4, using the official Shizuku API. It will be optional,
-and it will not claim access to other apps' private `/data/data` directories.
+Optional. Install and start [Shizuku](https://shizuku.rikka.app/), then open Settings in the app and grant permission.
+Files created in `Android/data` through Shizuku belong to Shizuku's user (adb shell or root), so the owning app may not be able to change them.
 
 ## Third-party libraries
 
@@ -104,5 +129,6 @@ and it will not claim access to other apps' private `/data/data` directories.
 | jni (Rust crate) | MIT / Apache-2.0 |
 | sha2 (Rust crate) | MIT / Apache-2.0 |
 | AndroidX DataStore | Apache-2.0 |
+| Shizuku API and provider | Apache-2.0 |
 | zip, tar, flate2, sevenz-rust (Rust crates, pure Rust) | MIT / Apache-2.0 |
 | tempfile (Rust dev-dependency) | MIT / Apache-2.0 |

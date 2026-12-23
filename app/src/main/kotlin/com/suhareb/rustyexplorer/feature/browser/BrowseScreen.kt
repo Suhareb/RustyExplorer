@@ -70,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.suhareb.rustyexplorer.R
 import com.suhareb.rustyexplorer.core.storage.StorageEntry
+import com.suhareb.rustyexplorer.core.storage.isRestrictedPath
 import com.suhareb.rustyexplorer.data.Prefs
 import java.io.File
 
@@ -95,12 +96,21 @@ fun BrowseScreen(
         val searchSpec = tab.search
         if (searchSpec != null && tab.selection.isEmpty()) SearchFilters(searchSpec, vm)
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (isRestrictedPath(tab.location) && state.shizuku.ready) {
+            Text(
+                "Showing this folder through Shizuku (${state.shizuku.modeLabel})",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
         Box(Modifier.fillMaxWidth().height(3.dp)) {
             if (tab.loading || tab.searching) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val search = tab.search
             when {
+                tab.error != null && isRestrictedPath(tab.location) && !state.shizuku.ready -> ShizukuHint(vm)
                 tab.error != null -> CenterMessage(tab.error, isError = true)
                 search != null && entries.isEmpty() -> CenterMessage(
                     when {
@@ -550,5 +560,27 @@ private fun <T> ChipMenu(label: String, active: Boolean, options: List<Pair<Stri
                 DropdownMenuItem(text = { Text(text) }, onClick = { open = false; onPick(value) })
             }
         }
+    }
+}
+
+@Composable
+private fun ShizukuHint(vm: ExplorerViewModel) {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            "Android hides Android/data and Android/obb from normal apps.",
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            "Rusty Explorer can show and manage them through Shizuku. It's optional and only used for these folders.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        androidx.compose.material3.Button(onClick = { vm.setDestination(Destination.SETTINGS) }) { Text("Set up Shizuku") }
     }
 }

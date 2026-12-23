@@ -7,9 +7,11 @@ import com.suhareb.rustyexplorer.core.filesystem.DupeGroup
 import com.suhareb.rustyexplorer.core.filesystem.OpProgress
 import com.suhareb.rustyexplorer.core.storage.DirectStorageProvider
 import com.suhareb.rustyexplorer.core.storage.StorageEntry
+import com.suhareb.rustyexplorer.core.update.ReleaseInfo
 import com.suhareb.rustyexplorer.data.StorageRoot
+import com.suhareb.rustyexplorer.shizuku.ShizukuState
 
-enum class Destination { HOME, BROWSE, RECENT, ANALYZER, DUPLICATES }
+enum class Destination { HOME, BROWSE, RECENT, ANALYZER, DUPLICATES, SETTINGS }
 
 enum class ViewMode { LIST, GRID }
 
@@ -77,6 +79,7 @@ sealed interface DialogState {
 sealed interface UiEffect {
     data class OpenFile(val path: String) : UiEffect
     data class Share(val paths: List<String>) : UiEffect
+    data object RequestInstallPermission : UiEffect
 }
 
 data class ExplorerState(
@@ -94,6 +97,9 @@ data class ExplorerState(
     val archive: ArchiveState? = null,
     val analysis: AnalysisState = AnalysisState(),
     val dupes: DupeUiState = DupeUiState(),
+    val shizuku: ShizukuState = ShizukuState(),
+    val update: UpdateUiState = UpdateUiState(),
+    val engineVersion: String? = null,
 ) {
     val tab: TabState? get() = tabs.getOrNull(activeTab)
 }
@@ -255,4 +261,18 @@ data class DupeUiState(
     val groups: List<DupeGroup> = emptyList(),
     val wasted: Long = 0,
     val selected: Set<String> = emptySet(),
+)
+
+// ---- self-update ---------------------------------------------------------------------------
+
+enum class UpdatePhase { IDLE, CHECKING, UP_TO_DATE, AVAILABLE, DOWNLOADING, READY, ERROR }
+
+data class UpdateUiState(
+    val phase: UpdatePhase = UpdatePhase.IDLE,
+    val release: ReleaseInfo? = null,
+    val downloaded: Long = 0,
+    val total: Long = -1,
+    val file: String? = null,
+    val message: String? = null,
+    val checkedAt: Long = 0,
 )
