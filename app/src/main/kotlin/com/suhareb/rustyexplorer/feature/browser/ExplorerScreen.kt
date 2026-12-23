@@ -111,11 +111,16 @@ fun ExplorerScreen(vm: ExplorerViewModel = viewModel()) {
     }
 
     BackHandler(enabled = state.destination != Destination.HOME) { vm.back() }
+    BackHandler(enabled = state.preview != null || state.archive != null) { vm.closeOverlay() }
     BackHandler(enabled = compact && drawerState.isOpen) { scope.launch { drawerState.close() } }
 
     val openMenu: () -> Unit = { scope.launch { drawerState.open() } }
     val navigate: (Destination) -> Unit = { d ->
-        vm.setDestination(d)
+        when (d) {
+            Destination.ANALYZER -> vm.openAnalyzer()
+            Destination.DUPLICATES -> vm.openDuplicates()
+            else -> vm.setDestination(d)
+        }
         scope.launch { drawerState.close() }
     }
     val openPath: (String) -> Unit = { p ->
@@ -138,7 +143,11 @@ fun ExplorerScreen(vm: ExplorerViewModel = viewModel()) {
                     Destination.HOME -> HomeScreen(state, prefs, vm, compact, openMenu, requestAccess)
                     Destination.BROWSE -> BrowseScreen(state, prefs, vm, compact, openMenu)
                     Destination.RECENT -> RecentScreen(state, vm, compact, openMenu)
+                    Destination.ANALYZER -> AnalyzerScreen(state, vm, compact, openMenu)
+                    Destination.DUPLICATES -> DuplicatesScreen(state, vm, compact, openMenu)
                 }
+                state.archive?.let { ArchiveScreen(it, vm) }
+                state.preview?.let { PreviewScreen(it, vm) }
             }
         }
     }
@@ -182,6 +191,8 @@ private fun SidebarContent(
         NavItem(R.drawable.ic_home, "Home", state.destination == Destination.HOME) { onDestination(Destination.HOME) }
         NavItem(R.drawable.ic_folder, "Browse", state.destination == Destination.BROWSE) { onDestination(Destination.BROWSE) }
         NavItem(R.drawable.ic_history, "Recent", state.destination == Destination.RECENT) { onDestination(Destination.RECENT) }
+        NavItem(R.drawable.ic_analytics, "Storage analysis", state.destination == Destination.ANALYZER) { onDestination(Destination.ANALYZER) }
+        NavItem(R.drawable.ic_copy, "Duplicate finder", state.destination == Destination.DUPLICATES) { onDestination(Destination.DUPLICATES) }
         HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
         SidebarLabel("Locations")
         state.roots.forEach { r -> NavItem(R.drawable.ic_folder_outline, r.label, false) { onOpenPath(r.path) } }

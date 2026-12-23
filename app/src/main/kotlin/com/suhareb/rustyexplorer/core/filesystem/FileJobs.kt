@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 
-enum class OpKind(val code: Int) { COPY(0), MOVE(1), DELETE(2), SCAN(3) }
+enum class OpKind(val code: Int) { COPY(0), MOVE(1), DELETE(2), SCAN(3), EXTRACT(4), ZIP(5) }
 
 enum class ConflictPolicy(val code: Int) { SKIP(0), REPLACE(1), KEEP_BOTH(2) }
 
@@ -30,6 +30,31 @@ data class OpProgress(
 }
 
 data class SearchBatch(val hits: List<StorageEntry>, val done: Boolean, val scanned: Long)
+
+data class ArchiveItem(
+    val path: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val size: Long,
+    val compressed: Long,
+    val modifiedMillis: Long,
+)
+
+data class CategoryStat(val name: String, val files: Long, val bytes: Long)
+
+data class AnalyzeBatch(val done: Boolean, val stats: List<CategoryStat>)
+
+data class DupeGroup(val size: Long, val hash: String, val paths: List<String>)
+
+data class DupeBatch(
+    val done: Boolean,
+    val scanned: Long,
+    /** 0 = listing files, 1 = hashing candidates. */
+    val phase: Int,
+    val groupsFound: Long,
+    val wastedBytes: Long,
+    val groups: List<DupeGroup>,
+)
 
 /** Handle to a running Rust job. Collecting [progress] releases the job when it ends. */
 class FileJob internal constructor(private val id: Long) {
@@ -59,25 +84,91 @@ object FileJobs {
         sources: List<String>,
         destDir: String,
         policy: ConflictPolicy = ConflictPolicy.SKIP,
+        /** ZIP compression level: 0 stores, 1..9 deflates. */
+        level: Int = 6,
+        /** For EXTRACT: archive entries to extract; empty means everything. */
+        only: List<String> = emptyList(),
     ): FileJob = withContext(Dispatchers.IO) {
-        FileJob(RustEngine.startOp(kind.code, EngineCodec.joinPaths(sources), destDir, policy.code))
+        FileJob(RustEngine.startOp(kind.code, EngineCodec.joinPaths(sources), destDir, policy.code, level, EngineCodec.joinPaths(only)))
     }
 
     /** Streams search hits as Rust finds them; ends after the walk completes. Cancelling the collector cancels the search. */
-    fun search(root: String, query: String, extensions: Set<String>, includeHidden: Boolean): Flow<SearchBatch> = flow {
-        val id = RustEngine.startSearch(root, query, extensions.joinToString(","), includeHidden)
+    fun search(
+        root: String,
+        query: String,
+        extensions: Set<String>,
+        includeHidden: Boolean,
+        minSize: Long = -1,
+        maxSize: Long = -1,
+        afterMillis: Long = -1,
+        beforeMillis: Long = -1,
+    ): Flow<SearchBatch> = jobFlow(
+        start = {
+            RustEngine.startSearch(
+                root, query, extensions.joinToString(","), includeHidden, minSize, maxSize, afterMillis, beforeMillis,
+            )
+        },
+        poll = { RustEngine.pollSearch(it) },
+        parse = EngineCodec::parseSearchPoll,
+        isDone = { it.done },
+        intervalMs = 120,
+    )
+
+    fun dupes(roots: List<String>, minSize: Long, includeHidden: Boolean): Flow<DupeBatch> = jobFlow(
+        start = { RustEngine.startDupes(EngineCodec.joinPaths(roots), minSize, includeHidden) },
+        poll = { RustEngine.pollDupes(it) },
+        parse = EngineCodec::parseDupePoll,
+        isDone = { it.done },
+        intervalMs = 250,
+    )
+
+    fun analyze(root: String): Flow<AnalyzeBatch> = jobFlow(
+        start = { RustEngine.startAnalyze(root) },
+        poll = { RustEngine.pollAnalyze(it) },
+        parse = EngineCodec::parseAnalyzePoll,
+        isDone = { it.done },
+        intervalMs = 300,
+    )
+
+    private fun <T> jobFlow(
+        start: () -> Long,
+        poll: (Long) -> String,
+        parse: (String) -> T,
+        isDone: (T) -> Boolean,
+        intervalMs: Long,
+    ): Flow<T> = flow {
+        val id = start()
         try {
             while (true) {
-                val b = EngineCodec.parseSearchPoll(RustEngine.pollSearch(id))
+                val b = parse(poll(id))
                 emit(b)
-                if (b.done) break
-                delay(120)
+                if (isDone(b)) break
+                delay(intervalMs)
             }
         } finally {
             runCatching { RustEngine.cancelJob(id) }
             runCatching { RustEngine.releaseJob(id) }
         }
     }.flowOn(Dispatchers.IO)
+
+    suspend fun listArchive(path: String): Result<List<ArchiveItem>> =
+        withContext(Dispatchers.IO) { runCatching { EngineCodec.parseArchiveList(RustEngine.listArchive(path)) } }
+
+    suspend fun bulkPreview(paths: List<String>, template: String, start: Long): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                RustEngine.bulkPreview(EngineCodec.joinPaths(paths), template, start)
+                    .split('\n').map { EngineCodec.unescape(it) }
+            }
+        }
+
+    suspend fun bulkRename(paths: List<String>, template: String, start: Long): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                RustEngine.bulkRename(EngineCodec.joinPaths(paths), template, start)
+                    .split('\n').map { EngineCodec.unescape(it) }
+            }
+        }
 
     suspend fun rename(path: String, newName: String): Result<String> =
         withContext(Dispatchers.IO) { runCatching { RustEngine.renamePath(path, newName) } }

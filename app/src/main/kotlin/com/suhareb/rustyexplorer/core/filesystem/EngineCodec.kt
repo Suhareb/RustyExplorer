@@ -114,4 +114,57 @@ object EngineCodec {
         }
         return SearchBatch(hits, done, scanned)
     }
+
+    fun parseArchiveList(raw: String): List<ArchiveItem> =
+        raw.lineSequence().filter { it.isNotEmpty() }.mapNotNull { line ->
+            val f = line.split('\t')
+            if (f.size != 5) return@mapNotNull null
+            val path = unescape(f[0])
+            ArchiveItem(
+                path = path,
+                name = path.substringAfterLast('/'),
+                isDirectory = f[1] == "d",
+                size = f[2].toLongOrNull() ?: 0L,
+                compressed = f[3].toLongOrNull() ?: 0L,
+                modifiedMillis = f[4].toLongOrNull() ?: 0L,
+            )
+        }.toList()
+
+    fun parseDupePoll(raw: String): DupeBatch {
+        var done = false
+        var scanned = 0L
+        var phase = 0
+        var found = 0L
+        var wasted = 0L
+        val groups = ArrayList<DupeGroup>()
+        for (line in raw.lineSequence()) {
+            val f = line.split('\t')
+            when {
+                f[0] == "H" && f.size >= 6 -> {
+                    done = f[1] == "1"
+                    scanned = f[2].toLongOrNull() ?: 0L
+                    phase = f[3].toIntOrNull() ?: 0
+                    found = f[4].toLongOrNull() ?: 0L
+                    wasted = f[5].toLongOrNull() ?: 0L
+                }
+                f[0] == "G" && f.size >= 5 ->
+                    groups += DupeGroup(f[1].toLongOrNull() ?: 0L, f[2], f.drop(3).map { unescape(it) })
+            }
+        }
+        return DupeBatch(done, scanned, phase, found, wasted, groups)
+    }
+
+    fun parseAnalyzePoll(raw: String): AnalyzeBatch {
+        var done = false
+        val stats = ArrayList<CategoryStat>()
+        for (line in raw.lineSequence()) {
+            val f = line.split('\t')
+            when {
+                f[0] == "H" && f.size >= 2 -> done = f[1] == "1"
+                f[0] == "C" && f.size >= 4 ->
+                    stats += CategoryStat(f[1], f[2].toLongOrNull() ?: 0L, f[3].toLongOrNull() ?: 0L)
+            }
+        }
+        return AnalyzeBatch(done, stats)
+    }
 }

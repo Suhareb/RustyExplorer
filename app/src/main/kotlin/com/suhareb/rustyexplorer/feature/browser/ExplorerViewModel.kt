@@ -58,6 +58,8 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
     private val listJobs = HashMap<Long, Job>()
     private val searchJobs = HashMap<Long, Job>()
     private var activeJob: FileJob? = null
+    private var analysisJob: Job? = null
+    private var dupeJob: Job? = null
 
     init {
         val roots = StorageRoots.detect(app)
@@ -105,7 +107,15 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- navigation ----------------------------------------------------------------------
 
-    fun setDestination(d: Destination) = _state.update { it.copy(destination = d) }
+    fun setDestination(d: Destination) {
+        if (d != Destination.ANALYZER) analysisJob?.cancel()
+        _state.update {
+            it.copy(
+                destination = d,
+                analysis = if (d != Destination.ANALYZER) it.analysis.copy(running = false) else it.analysis,
+            )
+        }
+    }
 
     /** Back press: returns true if it consumed the event. */
     fun back(): Boolean {
@@ -180,15 +190,45 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             }
             navigate(tab.id, crumbs)
         } else if (tab.canModify) {
-            openFile(entry.id)
+            openAny(entry.id)
         } else {
             showMessage("Opening files from granted folders isn't supported yet.")
         }
     }
 
-    fun openFile(path: String) {
+    /** Archives open in the archive browser, previewable files in the previewer, the rest in another app. */
+    fun openAny(path: String) {
+        val name = File(path).name
+        viewModelScope.launch { repo.addRecent(path) }
+        val kind = previewKindOf(name)
+        when {
+            isArchiveName(name) -> openArchive(path)
+            kind != null -> _state.update { it.copy(preview = PreviewState(path, name, kind)) }
+            else -> _effects.tryEmit(UiEffect.OpenFile(path))
+        }
+    }
+
+    /** Always hands the file to another app. */
+    fun openExternal(path: String) {
         viewModelScope.launch { repo.addRecent(path) }
         _effects.tryEmit(UiEffect.OpenFile(path))
+    }
+
+    fun sharePaths(paths: List<String>) {
+        _effects.tryEmit(UiEffect.Share(paths))
+    }
+
+    /** Closes the preview or archive browser (or goes up inside the archive). Returns true if it did something. */
+    fun closeOverlay(): Boolean {
+        val s = _state.value
+        return when {
+            s.preview != null -> { _state.update { it.copy(preview = null) }; true }
+            s.archive != null -> {
+                if (s.archive.dir.isNotEmpty()) archiveUp() else _state.update { it.copy(archive = null) }
+                true
+            }
+            else -> false
+        }
     }
 
     // ---- tabs ----------------------------------------------------------------------------
@@ -313,11 +353,18 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
         runSearch(t.id, debounce = true)
     }
 
+    /** Changes the search type/size/date filters and re-runs the search. */
+    fun updateSearch(change: (SearchSpec) -> SearchSpec) {
+        val t = _state.value.tab ?: return
+        updateTab(t.id) { it.copy(search = change(it.search ?: SearchSpec())) }
+        runSearch(t.id, debounce = false)
+    }
+
     private fun runSearch(id: Long, debounce: Boolean) {
         searchJobs.remove(id)?.cancel()
         val tab = _state.value.tabs.firstOrNull { it.id == id } ?: return
         val spec = tab.search ?: return
-        if (spec.query.isBlank() && spec.extensions.isEmpty()) {
+        if (!spec.hasCriteria) {
             updateTab(id) { it.copy(results = emptyList(), searching = false, resultsCapped = false) }
             return
         }
@@ -328,7 +375,11 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             updateTab(id) { it.copy(results = emptyList(), searching = true, resultsCapped = false) }
             var count = 0
             try {
-                FileJobs.search(root, spec.query.trim(), spec.extensions, hidden)
+                val after = spec.withinDays?.let { System.currentTimeMillis() - it * 86_400_000L } ?: -1L
+                FileJobs.search(
+                    root, spec.query.trim(), spec.extensions, hidden,
+                    minSize = spec.minSize ?: -1L, maxSize = spec.maxSize ?: -1L, afterMillis = after,
+                )
                     .takeWhile { count < MAX_RESULTS }
                     .collect { batch ->
                         count += batch.hits.size
@@ -398,32 +449,42 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
         startOp(OpKind.DELETE, paths, "", ConflictPolicy.SKIP)
     }
 
-    private fun startOp(kind: OpKind, sources: List<String>, destDir: String, policy: ConflictPolicy) {
+    private fun startOp(
+        kind: OpKind,
+        sources: List<String>,
+        destDir: String,
+        policy: ConflictPolicy,
+        level: Int = 6,
+        only: List<String> = emptyList(),
+        label: String? = null,
+    ) {
         if (_state.value.op != null) {
             showMessage("Another operation is still running")
             return
         }
         val n = sources.size
         val items = "$n item${if (n == 1) "" else "s"}"
-        val label = when (kind) {
+        val title = label ?: when (kind) {
             OpKind.COPY -> "Copying $items"
             OpKind.MOVE -> "Moving $items"
             OpKind.DELETE -> "Deleting $items"
+            OpKind.EXTRACT -> "Extracting"
+            OpKind.ZIP -> "Creating ZIP"
             OpKind.SCAN -> "Scanning"
         }
         viewModelScope.launch {
             val job = try {
-                FileJobs.start(kind, sources, destDir, policy)
+                FileJobs.start(kind, sources, destDir, policy, level, only)
             } catch (e: Exception) {
                 showMessage(e.message ?: "Could not start the operation")
                 return@launch
             }
             activeJob = job
-            _state.update { it.copy(op = OpUi(label, OpProgress())) }
+            _state.update { it.copy(op = OpUi(title, OpProgress())) }
             var last = OpProgress()
             job.progress().collect { p ->
                 last = p
-                _state.update { it.copy(op = OpUi(label, p)) }
+                _state.update { it.copy(op = OpUi(title, p)) }
             }
             activeJob = null
             val clean = last.errors.isEmpty() && !last.cancelled
@@ -432,17 +493,12 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             }
             refreshAllTabs()
             refreshRoots()
-            report(kind, items, last)
+            if (kind == OpKind.DELETE) pruneDupes()
+            report(kind, items, last, destDir)
         }
     }
 
-    private fun report(kind: OpKind, items: String, p: OpProgress) {
-        val verb = when (kind) {
-            OpKind.COPY -> "Copied"
-            OpKind.MOVE -> "Moved"
-            OpKind.DELETE -> "Deleted"
-            OpKind.SCAN -> ""
-        }
+    private fun report(kind: OpKind, items: String, p: OpProgress, dest: String) {
         val skipped = if (p.skipped > 0) " · ${p.skipped} skipped" else ""
         when {
             p.cancelled -> showMessage("Cancelled")
@@ -451,7 +507,12 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
                 val title = if (p.errors.isNotEmpty()) "Some items failed" else "Finished with notes"
                 _state.update { it.copy(dialog = DialogState.Report(title, lines)) }
             }
-            else -> showMessage("$verb $items$skipped")
+            kind == OpKind.EXTRACT -> showMessage("Extracted ${p.files} file${if (p.files == 1L) "" else "s"} to ${File(dest).name}$skipped")
+            kind == OpKind.ZIP -> showMessage("Created ${File(dest).name}$skipped")
+            kind == OpKind.COPY -> showMessage("Copied $items$skipped")
+            kind == OpKind.MOVE -> showMessage("Moved $items$skipped")
+            kind == OpKind.DELETE -> showMessage("Deleted $items")
+            else -> Unit
         }
     }
 
@@ -507,6 +568,211 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissDialog() = _state.update { it.copy(dialog = null) }
 
+    // ---- archives ------------------------------------------------------------------------------
+
+    fun openArchive(path: String) {
+        _state.update { it.copy(archive = ArchiveState(path, File(path).name)) }
+        viewModelScope.launch {
+            val r = FileJobs.listArchive(path)
+            _state.update { s ->
+                val a = s.archive
+                if (a == null || a.path != path) {
+                    s
+                } else {
+                    r.fold(
+                        onSuccess = { s.copy(archive = a.copy(entries = it, loading = false)) },
+                        onFailure = { s.copy(archive = a.copy(loading = false, error = it.message ?: it.toString())) },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun updateArchive(f: (ArchiveState) -> ArchiveState) = _state.update { s ->
+        s.archive?.let { s.copy(archive = f(it)) } ?: s
+    }
+
+    fun archiveEnter(dir: String) = updateArchive { it.copy(dir = dir, selection = emptySet()) }
+
+    fun archiveUp() = updateArchive { it.copy(dir = it.dir.substringBeforeLast('/', ""), selection = emptySet()) }
+
+    fun archiveToggle(path: String) = updateArchive {
+        it.copy(selection = if (path in it.selection) it.selection - path else it.selection + path)
+    }
+
+    private fun uniqueDir(parent: File, name: String): File {
+        var d = File(parent, name)
+        var i = 1
+        while (d.exists()) d = File(parent, "$name ($i)").also { i++ }
+        return d
+    }
+
+    /** Extracts into a new folder next to the archive, so nothing existing is touched. */
+    fun extractFrom(archivePath: String, only: List<String> = emptyList()) {
+        val parent = File(archivePath).parentFile ?: return
+        val dest = uniqueDir(parent, archiveStem(File(archivePath).name))
+        startOp(
+            OpKind.EXTRACT, listOf(archivePath), dest.path, ConflictPolicy.KEEP_BOTH,
+            only = only, label = "Extracting ${File(archivePath).name}",
+        )
+    }
+
+    fun extractOpenArchive(onlySelected: Boolean) {
+        val a = _state.value.archive ?: return
+        extractFrom(a.path, if (onlySelected) a.selection.toList() else emptyList())
+    }
+
+    fun extractSelectedArchive() {
+        val e = selectedEntries().singleOrNull() ?: return
+        clearSelection()
+        extractFrom(e.id)
+    }
+
+    fun requestZip() {
+        val paths = selectedEntries().map { it.id }
+        if (paths.isEmpty()) return
+        val suggested = if (paths.size == 1) File(paths[0]).name.substringBeforeLast('.', File(paths[0]).name) else "Archive"
+        _state.update { it.copy(dialog = DialogState.Zip(paths, suggested)) }
+    }
+
+    fun createZip(paths: List<String>, name: String, level: Int) {
+        dismissDialog()
+        val parent = File(paths.first()).parentFile ?: return
+        val fileName = name.trim().let { if (it.lowercase().endsWith(".zip")) it else "$it.zip" }
+        clearSelection()
+        startOp(
+            OpKind.ZIP, paths, File(parent, fileName).path, ConflictPolicy.KEEP_BOTH,
+            level = level, label = "Creating $fileName",
+        )
+    }
+
+    // ---- bulk rename ---------------------------------------------------------------------------
+
+    fun requestBulkRename() {
+        val paths = selectedEntries().map { it.id }
+        if (paths.size >= 2) _state.update { it.copy(dialog = DialogState.BulkRename(paths)) }
+    }
+
+    fun bulkRename(paths: List<String>, template: String, start: Long) {
+        dismissDialog()
+        viewModelScope.launch {
+            FileJobs.bulkRename(paths, template, start)
+                .onSuccess { showMessage("Renamed ${paths.size} items") }
+                .onFailure { showMessage("Rename failed: ${it.message}") }
+            refreshAllTabs()
+        }
+    }
+
+    // ---- storage analysis ----------------------------------------------------------------------
+
+    fun openAnalyzer() {
+        setDestination(Destination.ANALYZER)
+        val root = _state.value.analysis.rootPath.ifEmpty { _state.value.roots.firstOrNull()?.path.orEmpty() }
+        if (root.isNotEmpty()) startAnalysis(root)
+    }
+
+    fun startAnalysis(rootPath: String) {
+        analysisJob?.cancel()
+        _state.update { it.copy(analysis = AnalysisState(rootPath, emptyList(), running = true)) }
+        analysisJob = viewModelScope.launch {
+            try {
+                FileJobs.analyze(rootPath).collect { b ->
+                    _state.update { it.copy(analysis = it.analysis.copy(stats = b.stats, running = !b.done)) }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showMessage("Analysis failed: ${e.message}")
+                _state.update { it.copy(analysis = it.analysis.copy(running = false)) }
+            }
+        }
+    }
+
+    // ---- duplicate finder ----------------------------------------------------------------------
+
+    fun openDuplicates(rootPath: String? = null) {
+        setDestination(Destination.DUPLICATES)
+        _state.update { s ->
+            val root = rootPath ?: s.dupes.rootPath.ifEmpty { s.roots.firstOrNull()?.path.orEmpty() }
+            if (root == s.dupes.rootPath) s else s.copy(dupes = DupeUiState(rootPath = root, minSize = s.dupes.minSize))
+        }
+    }
+
+    fun setDupeRoot(path: String) = _state.update { it.copy(dupes = DupeUiState(rootPath = path, minSize = it.dupes.minSize)) }
+
+    fun setDupeMinSize(bytes: Long) = _state.update { it.copy(dupes = it.dupes.copy(minSize = bytes)) }
+
+    fun startDuplicateScan() {
+        dupeJob?.cancel()
+        val d = _state.value.dupes
+        if (d.rootPath.isEmpty()) return
+        _state.update { it.copy(dupes = d.copy(running = true, started = true, scanned = 0, phase = 0, groups = emptyList(), wasted = 0, selected = emptySet())) }
+        dupeJob = viewModelScope.launch {
+            try {
+                FileJobs.dupes(listOf(d.rootPath), d.minSize, prefs.value.showHidden).collect { b ->
+                    _state.update {
+                        it.copy(
+                            dupes = it.dupes.copy(
+                                scanned = b.scanned, phase = b.phase, wasted = b.wastedBytes,
+                                groups = it.dupes.groups + b.groups, running = !b.done,
+                            )
+                        )
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showMessage("Scan failed: ${e.message}")
+                _state.update { it.copy(dupes = it.dupes.copy(running = false)) }
+            }
+        }
+    }
+
+    fun stopDuplicateScan() {
+        dupeJob?.cancel()
+        _state.update { it.copy(dupes = it.dupes.copy(running = false)) }
+    }
+
+    fun toggleDupe(path: String) = _state.update {
+        val d = it.dupes
+        it.copy(dupes = d.copy(selected = if (path in d.selected) d.selected - path else d.selected + path))
+    }
+
+    /** Selects every copy except the first in each group. Nothing is deleted until you confirm. */
+    fun selectDuplicateExtras() = _state.update {
+        it.copy(dupes = it.dupes.copy(selected = it.dupes.groups.flatMap { g -> g.paths.drop(1) }.toSet()))
+    }
+
+    fun clearDuplicateSelection() = _state.update { it.copy(dupes = it.dupes.copy(selected = emptySet())) }
+
+    fun requestDeleteDuplicates() {
+        val d = _state.value.dupes
+        if (d.selected.isEmpty()) return
+        if (d.groups.any { g -> g.paths.all { it in d.selected } }) {
+            showMessage("Keep at least one copy of every file")
+            return
+        }
+        _state.update { it.copy(dialog = DialogState.Delete(d.selected.toList())) }
+    }
+
+    private suspend fun pruneDupes() {
+        val d = _state.value.dupes
+        if (d.groups.isEmpty()) return
+        val groups = withContext(Dispatchers.IO) {
+            d.groups.map { g -> g.copy(paths = g.paths.filter { File(it).exists() }) }.filter { it.paths.size > 1 }
+        }
+        val remaining = groups.flatMap { it.paths }.toSet()
+        _state.update {
+            it.copy(
+                dupes = it.dupes.copy(
+                    groups = groups,
+                    selected = it.dupes.selected.filter { p -> p in remaining }.toSet(),
+                    wasted = groups.sumOf { g -> g.size * (g.paths.size - 1) },
+                )
+            )
+        }
+    }
+
     // ---- preferences ----------------------------------------------------------------------
 
     fun setViewMode(m: ViewMode) { viewModelScope.launch { repo.setViewMode(m) } }
@@ -528,6 +794,8 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         activeJob?.cancel()
+        analysisJob?.cancel()
+        dupeJob?.cancel()
         super.onCleared()
     }
 

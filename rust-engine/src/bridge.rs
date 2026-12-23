@@ -114,6 +114,8 @@ pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine
     sources: JString<'l>,
     dest_dir: JString<'l>,
     conflict: jni::sys::jint,
+    level: jni::sys::jint,
+    only: JString<'l>,
 ) -> jlong {
     run(&mut env, |env| {
         let kind = OpKind::from_i32(kind).ok_or_else(|| "unknown operation".to_string())?;
@@ -124,10 +126,18 @@ pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine
             .collect();
         let dest = PathBuf::from(read_str(env, &dest_dir)?);
         let policy = Conflict::from_i32(conflict);
+        let extra = ops::OpExtra {
+            level: level as i64,
+            only: read_str(env, &only)?
+                .split('\n')
+                .filter(|s| !s.is_empty())
+                .map(crate::fs::unescape)
+                .collect(),
+        };
         let ctl = Arc::new(OpCtl::new());
         let id = jobs::register(Job::Op(ctl.clone()));
         let worker = ctl.clone();
-        if let Err(e) = spawn_named("rusty-op", move || ops::run(kind, sources, dest, policy, worker)) {
+        if let Err(e) = spawn_named("rusty-op", move || ops::run_ext(kind, sources, dest, policy, extra, worker)) {
             jobs::release(id);
             return Err(e);
         }
@@ -160,6 +170,10 @@ pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine
     query: JString<'l>,
     extensions: JString<'l>,
     include_hidden: jboolean,
+    min_size: jlong,
+    max_size: jlong,
+    after_ms: jlong,
+    before_ms: jlong,
 ) -> jlong {
     run(&mut env, |env| {
         let root = PathBuf::from(read_str(env, &root)?);
@@ -173,7 +187,14 @@ pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine
         let id = jobs::register(Job::Search(ctl.clone()));
         let worker = ctl.clone();
         if let Err(e) = spawn_named("rusty-search", move || {
-            search::run(root, query, exts, include_hidden != 0, worker)
+            let opt = |v: jlong| if v < 0 { None } else { Some(v) };
+            let filters = search::Filters {
+                min_size: opt(min_size).map(|v| v as u64),
+                max_size: opt(max_size).map(|v| v as u64),
+                after_ms: opt(after_ms),
+                before_ms: opt(before_ms),
+            };
+            search::run_with(root, query, exts, include_hidden != 0, filters, worker)
         }) {
             jobs::release(id);
             return Err(e);
@@ -246,6 +267,150 @@ pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine
         let p = read_str(env, &parent)?;
         let n = read_str(env, &name)?;
         crate::fs::create_folder(Path::new(&p), &n).map_err(|e| e.to_string())
+    });
+    match out {
+        Some(s) => to_jstring(&mut env, s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+// ---- Phase 3: archives, duplicates, analyzer, bulk rename ---------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_listArchive<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    path: JString<'l>,
+) -> jstring {
+    let out = run(&mut env, |env| {
+        let p = read_str(env, &path)?;
+        let entries = crate::archive::list(Path::new(&p)).map_err(|e| format!("{p}: {e}"))?;
+        Ok(crate::archive::encode(&entries))
+    });
+    match out {
+        Some(s) => to_jstring(&mut env, s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_startDupes<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    roots: JString<'l>,
+    min_size: jlong,
+    include_hidden: jboolean,
+) -> jlong {
+    run(&mut env, |env| {
+        let roots: Vec<PathBuf> = read_str(env, &roots)?
+            .split('\n')
+            .filter(|s| !s.is_empty())
+            .map(|s| PathBuf::from(crate::fs::unescape(s)))
+            .collect();
+        let ctl = Arc::new(crate::dupes::DupeCtl::new());
+        let id = jobs::register(Job::Dupes(ctl.clone()));
+        let worker = ctl.clone();
+        let min = min_size.max(0) as u64;
+        if let Err(e) = spawn_named("rusty-dupes", move || {
+            crate::dupes::run(roots, min, include_hidden != 0, worker)
+        }) {
+            jobs::release(id);
+            return Err(e);
+        }
+        Ok(id as jlong)
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_pollDupes<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    id: jlong,
+) -> jstring {
+    let out = run(&mut env, |_| match jobs::get(id as i64) {
+        Some(Job::Dupes(c)) => Ok(c.poll()),
+        _ => Err("unknown job".to_string()),
+    });
+    match out {
+        Some(s) => to_jstring(&mut env, s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_startAnalyze<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    root: JString<'l>,
+) -> jlong {
+    run(&mut env, |env| {
+        let root = PathBuf::from(read_str(env, &root)?);
+        let ctl = Arc::new(crate::analyze::AnalyzeCtl::new());
+        let id = jobs::register(Job::Analyze(ctl.clone()));
+        let worker = ctl.clone();
+        if let Err(e) = spawn_named("rusty-analyze", move || crate::analyze::run(root, worker)) {
+            jobs::release(id);
+            return Err(e);
+        }
+        Ok(id as jlong)
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_pollAnalyze<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    id: jlong,
+) -> jstring {
+    let out = run(&mut env, |_| match jobs::get(id as i64) {
+        Some(Job::Analyze(c)) => Ok(c.poll()),
+        _ => Err("unknown job".to_string()),
+    });
+    match out {
+        Some(s) => to_jstring(&mut env, s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+fn split_paths(raw: &str) -> Vec<String> {
+    raw.split('\n').filter(|s| !s.is_empty()).map(crate::fs::unescape).collect()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_bulkPreview<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    paths: JString<'l>,
+    template: JString<'l>,
+    start: jlong,
+) -> jstring {
+    let out = run(&mut env, |env| {
+        let paths = split_paths(&read_str(env, &paths)?);
+        let template = read_str(env, &template)?;
+        let names = crate::bulk::preview(&paths, &template, start.max(0) as u64).map_err(|e| e.to_string())?;
+        Ok(names.iter().map(|n| crate::fs::escape(n)).collect::<Vec<_>>().join("\n"))
+    });
+    match out {
+        Some(s) => to_jstring(&mut env, s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_bulkRename<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    paths: JString<'l>,
+    template: JString<'l>,
+    start: jlong,
+) -> jstring {
+    let out = run(&mut env, |env| {
+        let paths = split_paths(&read_str(env, &paths)?);
+        let template = read_str(env, &template)?;
+        let new = crate::bulk::apply(&paths, &template, start.max(0) as u64).map_err(|e| e.to_string())?;
+        Ok(new.iter().map(|n| crate::fs::escape(n)).collect::<Vec<_>>().join("\n"))
     });
     match out {
         Some(s) => to_jstring(&mut env, s),

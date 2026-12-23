@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::analyze::AnalyzeCtl;
+use crate::dupes::DupeCtl;
 use crate::ops::OpCtl;
 use crate::search::SearchCtl;
 
@@ -11,6 +13,8 @@ use crate::search::SearchCtl;
 pub enum Job {
     Op(Arc<OpCtl>),
     Search(Arc<SearchCtl>),
+    Dupes(Arc<DupeCtl>),
+    Analyze(Arc<AnalyzeCtl>),
 }
 
 static NEXT: AtomicI64 = AtomicI64::new(1);
@@ -36,6 +40,8 @@ pub fn cancel(id: i64) {
     match get(id) {
         Some(Job::Op(c)) => c.cancel(),
         Some(Job::Search(c)) => c.cancel(),
+        Some(Job::Dupes(c)) => c.cancel(),
+        Some(Job::Analyze(c)) => c.cancel(),
         None => {}
     }
 }

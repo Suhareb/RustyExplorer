@@ -29,6 +29,23 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(s)
 }
 
+/// SHA-256 of at most the first `max` bytes of a file (lowercase hex).
+pub fn sha256_prefix(path: &Path, max: usize) -> io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; max];
+    let mut n = 0;
+    while n < max {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let digest = Sha256::digest(&buf[..n]);
+    Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

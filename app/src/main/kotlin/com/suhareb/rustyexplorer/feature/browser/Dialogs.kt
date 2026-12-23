@@ -1,6 +1,13 @@
 package com.suhareb.rustyexplorer.feature.browser
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.RadioButton
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -63,6 +70,8 @@ fun DialogHost(state: ExplorerState, vm: ExplorerViewModel) {
         is DialogState.Conflict -> ConflictDialog(d.names, vm::resolveConflict)
         is DialogState.Properties -> PropertiesDialog(d, vm::dismissDialog)
         is DialogState.Report -> ReportDialog(d, vm::dismissDialog)
+        is DialogState.Zip -> ZipDialog(d, { name, level -> vm.createZip(d.paths, name, level) }, vm::dismissDialog)
+        is DialogState.BulkRename -> BulkRenameDialog(d, { t, n -> vm.bulkRename(d.paths, t, n) }, vm::dismissDialog)
     }
 }
 
@@ -275,4 +284,91 @@ private fun Prop(label: String, value: String) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(value, style = MaterialTheme.typography.bodyMedium)
     }
+}
+
+@Composable
+private fun ZipDialog(d: DialogState.Zip, onConfirm: (String, Int) -> Unit, onDismiss: () -> Unit) {
+    var name by remember { mutableStateOf(d.suggestedName) }
+    var level by remember { mutableIntStateOf(6) }
+    val trimmed = name.trim()
+    val invalid = trimmed.isEmpty() || '/' in trimmed || trimmed == "." || trimmed == ".."
+    val n = d.paths.size
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Compress $n item${if (n == 1) "" else "s"} to ZIP") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    isError = name.isNotEmpty() && invalid,
+                    label = { Text("Archive name") },
+                    suffix = { Text(".zip") },
+                )
+                Text("Compression", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+                listOf("Store (no compression)" to 0, "Fast" to 1, "Normal" to 6, "Best (slowest)" to 9).forEach { (label, v) ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { level = v },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = level == v, onClick = { level = v })
+                        Text(label)
+                    }
+                }
+                Text(
+                    "If a file with that name exists, the new archive gets a numbered name instead.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onConfirm(trimmed, level) }, enabled = !invalid) { Text("Create") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun BulkRenameDialog(d: DialogState.BulkRename, onConfirm: (String, Long) -> Unit, onDismiss: () -> Unit) {
+    var template by remember { mutableStateOf("{name} {n:2}") }
+    var start by remember { mutableStateOf("1") }
+    var preview by remember { mutableStateOf<Result<List<String>>?>(null) }
+    val first = start.toLongOrNull()
+    LaunchedEffect(template, start) {
+        preview = FileJobs.bulkPreview(d.paths, template, first ?: 1L)
+    }
+    val names = preview?.getOrNull()
+    val error = preview?.exceptionOrNull()?.message
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename ${d.paths.size} items") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = template, onValueChange = { template = it }, singleLine = true, label = { Text("Name template") })
+                OutlinedTextField(
+                    value = start,
+                    onValueChange = { start = it.filter(Char::isDigit).take(9) },
+                    singleLine = true,
+                    label = { Text("First number") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                Text(
+                    "{n} counter · {n:3} padded counter · {name} original name · {ext} extension. Extensions are kept unless you use {ext}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (error != null) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                if (names != null) {
+                    names.take(5).forEachIndexed { i, new ->
+                        Text("${File(d.paths[i]).name}  →  $new", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (names.size > 5) Text("…and ${names.size - 5} more", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(template, first ?: 1L) }, enabled = names != null && first != null) { Text("Rename") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

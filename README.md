@@ -6,7 +6,7 @@ breadcrumb bar) adapted for touch. License: MIT.
 
 <p align="center"><img src="assets/icon.png" width="96" alt="Rusty Explorer icon"></p>
 
-**Status: Phase 2 (core file manager).** Everything listed under "What works" is implemented; everything
+**Status: Phase 3 (advanced file management).** Everything listed under "What works" is implemented; everything
 else in the roadmap is not, and the app has no buttons for it.
 
 ## What works
@@ -23,14 +23,27 @@ else in the roadmap is not, and the app has no buttons for it.
   long-press multi-select, copy / cut / paste, delete (permanent, with confirmation), rename, new folder,
   share, properties (folder size is counted in Rust; SHA-256 on demand), conflict dialog, progress dialog with Cancel,
   favourites, per-folder recursive search with debounce.
-- **Recent:** files opened from the app (opened in other apps through a FileProvider).
+- **Recent:** files opened from the app.
+- **Opening files:** archives open in the built-in archive browser; images, video, audio, PDFs and text/code/JSON open in
+  the built-in previewer (pinch-zoom images, page-by-page PDF, play/seek audio, video controls, 512 KB text window with
+  JSON pretty-printing); anything else opens in another app through a FileProvider. Image and video thumbnails appear in
+  list and grid with a bounded loader and memory-capped cache.
+- **Archives:** browse ZIP, TAR, TAR.GZ/TGZ, GZ and 7z with folder navigation and size/ratio info; extract everything or
+  selected entries into a new folder next to the archive; create ZIP files with Store/Fast/Normal/Best compression.
+  Extraction rejects absolute paths and `..`, skips links inside archives, and writes through temp files.
+  RAR is not supported (its decoder is a non-free C library).
+- **Search:** name, extension/type, size and modified-date filters, with the existing sort options, incremental results
+  and cancellation.
+- **Storage analysis:** per-volume usage plus a per-category breakdown computed in Rust; tap a category to list its files.
+- **Duplicate finder:** groups by size, then a 64 KiB prefix hash, then full SHA-256. It only reports; you choose what to delete,
+  and the app refuses to delete every copy of a file.
+- **Bulk rename:** templates with `{n}`, `{n:3}`, `{name}`, `{ext}`, a live preview, collision checks, all-or-nothing apply.
 - **Layout:** navigation drawer on phones, permanent sidebar from 840 dp wide.
 - **Storage providers:** Direct (Rust, needs "All files access") and SAF (read-only browsing of a folder you grant).
   The Shizuku provider is a placeholder until Phase 4.
 
-Not yet implemented: dual-pane, thumbnails and previews, archives, storage analyzer, duplicate finder,
-trash/undo, file operations inside SAF folders, Shizuku, network storage, transfers, settings screen,
-dynamic colour, Material 3 Expressive components.
+Not yet implemented: dual-pane and a side preview panel on tablets, trash/undo, file operations inside SAF folders,
+Shizuku, network storage, transfers, settings screen, dynamic colour, Material 3 Expressive components.
 
 ## Permissions
 
@@ -91,4 +104,5 @@ and it will not claim access to other apps' private `/data/data` directories.
 | jni (Rust crate) | MIT / Apache-2.0 |
 | sha2 (Rust crate) | MIT / Apache-2.0 |
 | AndroidX DataStore | Apache-2.0 |
+| zip, tar, flate2, sevenz-rust (Rust crates, pure Rust) | MIT / Apache-2.0 |
 | tempfile (Rust dev-dependency) | MIT / Apache-2.0 |

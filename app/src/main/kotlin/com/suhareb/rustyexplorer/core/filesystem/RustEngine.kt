@@ -24,13 +24,29 @@ object RustEngine {
 
     // ---- jobs (copy / move / delete / scan) ----
     /** Starts a background job in Rust. [sources] are newline-joined, escaped paths. Returns a job id. */
-    external fun startOp(kind: Int, sources: String, destDir: String, conflict: Int): Long
+    external fun startOp(
+        kind: Int,
+        sources: String,
+        destDir: String,
+        conflict: Int,
+        level: Int,
+        only: String,
+    ): Long
 
     /** Snapshot of a job, decoded by [EngineCodec.parseOpPoll]. */
     external fun pollOp(id: Long): String
 
     /** Starts an incremental recursive search. [extensions] is comma separated, without dots. */
-    external fun startSearch(root: String, query: String, extensions: String, includeHidden: Boolean): Long
+    external fun startSearch(
+        root: String,
+        query: String,
+        extensions: String,
+        includeHidden: Boolean,
+        minSize: Long,
+        maxSize: Long,
+        afterMillis: Long,
+        beforeMillis: Long,
+    ): Long
 
     /** Drains new search hits, decoded by [EngineCodec.parseSearchPoll]. */
     external fun pollSearch(id: Long): String
@@ -44,4 +60,22 @@ object RustEngine {
 
     /** Creates one folder. Returns its path. */
     external fun createFolder(parent: String, name: String): String
+
+    // ---- archives, duplicates, analyzer, bulk rename ----
+    /** Entries of an archive, decoded by [EngineCodec.parseArchiveList]. */
+    external fun listArchive(path: String): String
+
+    external fun startDupes(roots: String, minSize: Long, includeHidden: Boolean): Long
+
+    external fun pollDupes(id: Long): String
+
+    external fun startAnalyze(root: String): Long
+
+    external fun pollAnalyze(id: Long): String
+
+    /** New names (escaped, newline separated) for [paths] under [template]. */
+    external fun bulkPreview(paths: String, template: String, start: Long): String
+
+    /** Renames all or none. Returns the new paths (escaped, newline separated). */
+    external fun bulkRename(paths: String, template: String, start: Long): String
 }

@@ -45,7 +45,7 @@ fun RecentScreen(state: ExplorerState, vm: ExplorerViewModel, compact: Boolean, 
                 contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 12.dp + bottom),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(state.recents, key = { it.id }) { e -> RecentRow(e) { vm.openFile(e.id) } }
+                items(state.recents, key = { it.id }) { e -> RecentRow(e) { vm.openAny(e.id) } }
             }
         }
     }

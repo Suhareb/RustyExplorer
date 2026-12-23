@@ -25,6 +25,8 @@ pub enum OpKind {
     Move,
     Delete,
     Scan,
+    Extract,
+    Zip,
 }
 
 impl OpKind {
@@ -34,6 +36,8 @@ impl OpKind {
             1 => Some(OpKind::Move),
             2 => Some(OpKind::Delete),
             3 => Some(OpKind::Scan),
+            4 => Some(OpKind::Extract),
+            5 => Some(OpKind::Zip),
             _ => None,
         }
     }
@@ -59,13 +63,13 @@ impl Conflict {
 /// Shared state of one running job; polled by Kotlin.
 #[derive(Default)]
 pub struct OpCtl {
-    cancel: AtomicBool,
-    finished: AtomicBool,
-    bytes_done: AtomicU64,
-    bytes_total: AtomicU64,
-    files: AtomicU64,
-    dirs: AtomicU64,
-    skipped: AtomicU64,
+    pub(crate) cancel: AtomicBool,
+    pub(crate) finished: AtomicBool,
+    pub(crate) bytes_done: AtomicU64,
+    pub(crate) bytes_total: AtomicU64,
+    pub(crate) files: AtomicU64,
+    pub(crate) dirs: AtomicU64,
+    pub(crate) skipped: AtomicU64,
     current: Mutex<String>,
     errors: Mutex<Vec<String>>,
     warnings: Mutex<Vec<String>>,
@@ -84,26 +88,26 @@ impl OpCtl {
     pub fn is_finished(&self) -> bool {
         self.finished.load(Relaxed)
     }
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.is_cancelled() {
             Err(cancelled_err())
         } else {
             Ok(())
         }
     }
-    fn set_current(&self, p: &Path) {
+    pub(crate) fn set_current(&self, p: &Path) {
         if let Ok(mut c) = self.current.lock() {
             *c = p.to_string_lossy().into_owned();
         }
     }
-    fn err(&self, msg: String) {
+    pub(crate) fn err(&self, msg: String) {
         if let Ok(mut v) = self.errors.lock() {
             if v.len() < MAX_MESSAGES {
                 v.push(msg);
             }
         }
     }
-    fn warn(&self, msg: String) {
+    pub(crate) fn warn(&self, msg: String) {
         if let Ok(mut v) = self.warnings.lock() {
             if v.len() < MAX_MESSAGES {
                 v.push(msg);
@@ -170,11 +174,11 @@ fn is_cancel(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Interrupted && e.to_string() == "cancelled"
 }
 
-fn invalid(msg: &str) -> io::Error {
+pub(crate) fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
 }
 
-fn exists_nofollow(p: &Path) -> bool {
+pub(crate) fn exists_nofollow(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
 
@@ -206,7 +210,7 @@ fn is_inside(dir: &Path, ancestor: &Path) -> io::Result<bool> {
     Ok(fs::canonicalize(dir)?.starts_with(fs::canonicalize(ancestor)?))
 }
 
-fn tree_size(path: &Path, ctl: &OpCtl) -> u64 {
+pub(crate) fn tree_size(path: &Path, ctl: &OpCtl) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(p) = stack.pop() {
@@ -414,16 +418,72 @@ fn scan_item(path: &Path, ctl: &OpCtl) -> io::Result<()> {
     }
 }
 
+/// Extra parameters for archive jobs.
+#[derive(Default, Clone)]
+pub struct OpExtra {
+    /// ZIP compression level: 0 = store, 1..=9 deflate.
+    pub level: i64,
+    /// Archive entries to extract (empty = everything).
+    pub only: Vec<String>,
+}
+
 /// Runs a whole job on the calling thread and marks it finished.
 pub fn run(kind: OpKind, sources: Vec<PathBuf>, dest: PathBuf, conflict: Conflict, ctl: Arc<OpCtl>) {
+    run_ext(kind, sources, dest, conflict, OpExtra::default(), ctl)
+}
+
+/// Like [`run`], with archive parameters.
+/// For `Extract`, `sources[0]` is the archive and `dest` the target folder.
+/// For `Zip`, `sources` are the items to add and `dest` is the full path of the `.zip` to create.
+pub fn run_ext(
+    kind: OpKind,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    conflict: Conflict,
+    extra: OpExtra,
+    ctl: Arc<OpCtl>,
+) {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        if matches!(kind, OpKind::Copy | OpKind::Move) {
-            if !dest.is_dir() {
-                ctl.err(format!("{}: destination is not a folder", dest.display()));
+        match kind {
+            OpKind::Copy | OpKind::Move => {
+                if !dest.is_dir() {
+                    ctl.err(format!("{}: destination is not a folder", dest.display()));
+                    return;
+                }
+                let total: u64 = sources.iter().map(|s| tree_size(s, &ctl)).sum();
+                ctl.bytes_total.store(total, Relaxed);
+            }
+            OpKind::Zip => {
+                let total: u64 = sources.iter().map(|s| tree_size(s, &ctl)).sum();
+                ctl.bytes_total.store(total, Relaxed);
+                if let Err(e) = crate::archive::create_zip(&sources, &dest, extra.level, conflict, &ctl) {
+                    if !is_cancel(&e) {
+                        ctl.err(format!("{}: {}", dest.display(), e));
+                    }
+                }
                 return;
             }
-            let total: u64 = sources.iter().map(|s| tree_size(s, &ctl)).sum();
-            ctl.bytes_total.store(total, Relaxed);
+            OpKind::Extract => {
+                let Some(archive) = sources.first() else {
+                    ctl.err("no archive given".to_string());
+                    return;
+                };
+                if let Ok(list) = crate::archive::list(archive) {
+                    let total: u64 = list
+                        .iter()
+                        .filter(|e| !e.is_dir && crate::archive::selected(&e.path, &extra.only))
+                        .map(|e| e.size)
+                        .sum();
+                    ctl.bytes_total.store(total, Relaxed);
+                }
+                if let Err(e) = crate::archive::extract(archive, &dest, &extra.only, conflict, &ctl) {
+                    if !is_cancel(&e) {
+                        ctl.err(format!("{}: {}", archive.display(), e));
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         for s in &sources {
             if ctl.is_cancelled() {
@@ -434,6 +494,7 @@ pub fn run(kind: OpKind, sources: Vec<PathBuf>, dest: PathBuf, conflict: Conflic
                 OpKind::Move => move_item(s, &dest, conflict, &ctl),
                 OpKind::Delete => delete_item(s, &ctl),
                 OpKind::Scan => scan_item(s, &ctl),
+                OpKind::Extract | OpKind::Zip => Ok(()),
             };
             if let Err(e) = r {
                 if is_cancel(&e) {

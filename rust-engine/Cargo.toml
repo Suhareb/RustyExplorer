@@ -1,6 +1,6 @@
 [package]
 name = "rusty-engine"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Filesystem engine for Rusty Explorer (Android)"
@@ -12,9 +12,15 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 jni = "0.21"
 sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate", "time"] }
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sevenz-rust = { version = "0.6", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+# Only used to build a 7z fixture in tests.
+sevenz-rust = { version = "0.6", features = ["compress"] }
 
 [profile.release]
 opt-level = 3

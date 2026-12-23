@@ -40,6 +40,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -91,6 +92,8 @@ fun BrowseScreen(
     Column(Modifier.fillMaxSize()) {
         TabStrip(state, vm, compact, onMenu)
         Toolbar(tab, prefs, entries, vm)
+        val searchSpec = tab.search
+        if (searchSpec != null && tab.selection.isEmpty()) SearchFilters(searchSpec, vm)
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Box(Modifier.fillMaxWidth().height(3.dp)) {
             if (tab.loading || tab.searching) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -202,7 +205,18 @@ private fun RowScope.SelectionActions(tab: TabState, prefs: Prefs, entries: List
                 onClick = { menu = false; vm.selectAll(entries.map { it.id }) },
             )
             DropdownMenuItem(text = { Text("Share") }, onClick = { menu = false; vm.shareSelection() })
+            DropdownMenuItem(text = { Text("Compress to ZIP…") }, onClick = { menu = false; vm.requestZip() })
+            if (tab.selection.size >= 2) {
+                DropdownMenuItem(text = { Text("Rename multiple…") }, onClick = { menu = false; vm.requestBulkRename() })
+            }
             if (tab.selection.size == 1) {
+                val only = entries.firstOrNull { it.id in tab.selection }
+                if (only != null && !only.isDirectory) {
+                    DropdownMenuItem(text = { Text("Open with…") }, onClick = { menu = false; vm.openExternal(only.id) })
+                    if (isArchiveName(only.name)) {
+                        DropdownMenuItem(text = { Text("Extract here") }, onClick = { menu = false; vm.extractSelectedArchive() })
+                    }
+                }
                 DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; vm.requestRename() })
                 DropdownMenuItem(text = { Text("Properties") }, onClick = { menu = false; vm.requestProperties() })
                 val e = entries.firstOrNull { it.id in tab.selection }
@@ -375,12 +389,7 @@ private fun EntryRow(
         if (selecting) {
             Checkbox(checked = selected, onCheckedChange = null, modifier = Modifier.size(20.dp))
         } else {
-            Icon(
-                painterResource(iconFor(e)),
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-                tint = if (e.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Thumb(e, mediaSize = 32.dp, iconSize = 20.dp)
         }
         Column(Modifier.weight(1f)) {
             Text(e.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -435,12 +444,7 @@ private fun EntryGrid(entries: List<StorageEntry>, tab: TabState, prefs: Prefs, 
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Box {
-                    Icon(
-                        painterResource(iconFor(e)),
-                        contentDescription = null,
-                        modifier = Modifier.size(iconSize),
-                        tint = if (e.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Thumb(e, mediaSize = iconSize + 16.dp, iconSize = iconSize)
                     if (selecting) {
                         Checkbox(
                             checked = selected,
@@ -485,6 +489,66 @@ private fun PasteBar(clip: Clipboard?, tab: TabState, vm: ExplorerViewModel) {
             )
             TextButton(onClick = vm::pasteHere) { Text("Paste here") }
             IconAction(R.drawable.ic_close, "Clear clipboard", vm::clearClipboard)
+        }
+    }
+}
+
+// ---- search filters --------------------------------------------------------------------------
+
+private const val MB = 1_048_576L
+
+@Composable
+private fun SearchFilters(spec: SearchSpec, vm: ExplorerViewModel) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val typeOptions: List<Pair<String, FileCategory?>> =
+                listOf<Pair<String, FileCategory?>>("Any" to null) + FileCategory.entries.map { it.label to it }
+            val typeLabel = when {
+                spec.extensions.isEmpty() -> "Any"
+                else -> FileCategory.entries.firstOrNull { it.extensions == spec.extensions }?.label ?: "Custom"
+            }
+            ChipMenu(
+                label = "Type: $typeLabel",
+                active = spec.extensions.isNotEmpty(),
+                options = typeOptions,
+            ) { cat ->
+                vm.updateSearch { it.copy(extensions = cat?.extensions ?: emptySet(), label = cat?.label) }
+            }
+            val sizeOptions: List<Pair<String, Pair<Long?, Long?>>> = listOf(
+                "Any" to (null to null),
+                "Under 1 MB" to (null to MB),
+                "1 – 100 MB" to (MB to 100 * MB),
+                "Over 100 MB" to (100 * MB to null),
+            )
+            val sizeLabel = sizeOptions.firstOrNull { it.second.first == spec.minSize && it.second.second == spec.maxSize }?.first ?: "Custom"
+            ChipMenu(
+                label = "Size: $sizeLabel",
+                active = spec.minSize != null || spec.maxSize != null,
+                options = sizeOptions,
+            ) { range -> vm.updateSearch { it.copy(minSize = range.first, maxSize = range.second) } }
+            val dateOptions: List<Pair<String, Int?>> = listOf("Any" to null, "Last 24 hours" to 1, "Last 7 days" to 7, "Last 30 days" to 30, "Last year" to 365)
+            val dateLabel = dateOptions.firstOrNull { it.second == spec.withinDays }?.first ?: "Any"
+            ChipMenu(
+                label = "Modified: $dateLabel",
+                active = spec.withinDays != null,
+                options = dateOptions,
+            ) { days -> vm.updateSearch { it.copy(withinDays = days) } }
+        }
+    }
+}
+
+@Composable
+private fun <T> ChipMenu(label: String, active: Boolean, options: List<Pair<String, T>>, onPick: (T) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(selected = active, onClick = { open = true }, label = { Text(label) })
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            options.forEach { (text, value) ->
+                DropdownMenuItem(text = { Text(text) }, onClick = { open = false; onPick(value) })
+            }
         }
     }
 }

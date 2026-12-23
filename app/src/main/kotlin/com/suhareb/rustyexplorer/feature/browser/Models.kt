@@ -1,12 +1,15 @@
 package com.suhareb.rustyexplorer.feature.browser
 
+import com.suhareb.rustyexplorer.core.filesystem.ArchiveItem
+import com.suhareb.rustyexplorer.core.filesystem.CategoryStat
 import com.suhareb.rustyexplorer.core.filesystem.ConflictPolicy
+import com.suhareb.rustyexplorer.core.filesystem.DupeGroup
 import com.suhareb.rustyexplorer.core.filesystem.OpProgress
 import com.suhareb.rustyexplorer.core.storage.DirectStorageProvider
 import com.suhareb.rustyexplorer.core.storage.StorageEntry
 import com.suhareb.rustyexplorer.data.StorageRoot
 
-enum class Destination { HOME, BROWSE, RECENT }
+enum class Destination { HOME, BROWSE, RECENT, ANALYZER, DUPLICATES }
 
 enum class ViewMode { LIST, GRID }
 
@@ -25,7 +28,14 @@ data class SearchSpec(
     val extensions: Set<String> = emptySet(),
     /** Set for category searches from Home (e.g. "Images"). */
     val label: String? = null,
-)
+    val minSize: Long? = null,
+    val maxSize: Long? = null,
+    /** Only items modified within this many days. */
+    val withinDays: Int? = null,
+) {
+    val hasCriteria: Boolean
+        get() = query.isNotBlank() || extensions.isNotEmpty() || minSize != null || maxSize != null || withinDays != null
+}
 
 data class TabState(
     val id: Long,
@@ -60,6 +70,8 @@ sealed interface DialogState {
     data class Conflict(val names: List<String>) : DialogState
     data class Properties(val entry: StorageEntry, val canHash: Boolean) : DialogState
     data class Report(val title: String, val lines: List<String>) : DialogState
+    data class Zip(val paths: List<String>, val suggestedName: String) : DialogState
+    data class BulkRename(val paths: List<String>) : DialogState
 }
 
 sealed interface UiEffect {
@@ -78,6 +90,10 @@ data class ExplorerState(
     val dialog: DialogState? = null,
     val message: UiMessage? = null,
     val recents: List<StorageEntry> = emptyList(),
+    val preview: PreviewState? = null,
+    val archive: ArchiveState? = null,
+    val analysis: AnalysisState = AnalysisState(),
+    val dupes: DupeUiState = DupeUiState(),
 ) {
     val tab: TabState? get() = tabs.getOrNull(activeTab)
 }
@@ -144,3 +160,99 @@ fun conflictLabel(p: ConflictPolicy): String = when (p) {
     ConflictPolicy.REPLACE -> "Replace"
     ConflictPolicy.KEEP_BOTH -> "Keep both"
 }
+
+// ---- previews ------------------------------------------------------------------------------
+
+enum class PreviewKind { IMAGE, VIDEO, AUDIO, PDF, TEXT }
+
+data class PreviewState(val path: String, val name: String, val kind: PreviewKind)
+
+private val IMAGE_EXT = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
+private val VIDEO_EXT = setOf("mp4", "mkv", "webm", "3gp", "m4v", "mov")
+private val AUDIO_EXT = setOf("mp3", "wav", "flac", "aac", "ogg", "m4a", "opus")
+private val TEXT_EXT = setOf(
+    "txt", "md", "json", "xml", "html", "htm", "css", "js", "ts", "kt", "kts", "java", "py", "rs", "go", "c", "cpp",
+    "h", "hpp", "cs", "sh", "yml", "yaml", "toml", "ini", "csv", "log", "conf", "properties", "gradle", "sql",
+    "swift", "rb", "php", "lua", "bat", "gitignore",
+)
+
+/** Which built-in previewer handles [name], or null if it should open in another app. */
+fun previewKindOf(name: String): PreviewKind? {
+    val ext = extensionOf(name)
+    return when {
+        ext in IMAGE_EXT -> PreviewKind.IMAGE
+        ext in VIDEO_EXT -> PreviewKind.VIDEO
+        ext in AUDIO_EXT -> PreviewKind.AUDIO
+        ext == "pdf" -> PreviewKind.PDF
+        ext in TEXT_EXT -> PreviewKind.TEXT
+        else -> null
+    }
+}
+
+// ---- archives ------------------------------------------------------------------------------
+
+private val ARCHIVE_SUFFIXES = listOf(".tar.gz", ".tgz", ".tar", ".gz", ".7z", ".zip", ".jar", ".apk", ".cbz")
+
+fun isArchiveName(name: String): Boolean = name.lowercase().let { n -> ARCHIVE_SUFFIXES.any { n.endsWith(it) } }
+
+/** Folder name used when extracting: the archive name without its extension. */
+fun archiveStem(name: String): String {
+    val l = name.lowercase()
+    for (s in listOf(".tar.gz", ".tgz")) if (l.endsWith(s)) return name.dropLast(s.length)
+    return name.substringBeforeLast('.', name)
+}
+
+data class ArchiveState(
+    val path: String,
+    val name: String,
+    val entries: List<ArchiveItem> = emptyList(),
+    val loading: Boolean = true,
+    val error: String? = null,
+    /** Folder inside the archive currently shown ("" = top level). */
+    val dir: String = "",
+    val selection: Set<String> = emptySet(),
+)
+
+/** Immediate children of [dir]; folders are synthesized from deeper paths and sorted first. */
+fun archiveChildren(entries: List<ArchiveItem>, dir: String): List<ArchiveItem> {
+    val prefix = if (dir.isEmpty()) "" else "$dir/"
+    val folders = LinkedHashMap<String, Long>()
+    val files = ArrayList<ArchiveItem>()
+    for (e in entries) {
+        if (!e.path.startsWith(prefix) || e.path == dir) continue
+        val rel = e.path.removePrefix(prefix)
+        if (rel.isEmpty()) continue
+        val slash = rel.indexOf('/')
+        when {
+            slash >= 0 -> {
+                val p = prefix + rel.substring(0, slash)
+                folders[p] = (folders[p] ?: 0L) + if (e.isDirectory) 0L else e.size
+            }
+            e.isDirectory -> if (e.path !in folders) folders[e.path] = 0L
+            else -> files += e
+        }
+    }
+    val dirs = folders.map { (p, size) -> ArchiveItem(p, p.substringAfterLast('/'), true, size, 0L, 0L) }
+        .sortedBy { it.name.lowercase() }
+    return dirs + files.sortedBy { it.name.lowercase() }
+}
+
+// ---- analyzer & duplicates -----------------------------------------------------------------
+
+data class AnalysisState(
+    val rootPath: String = "",
+    val stats: List<CategoryStat> = emptyList(),
+    val running: Boolean = false,
+)
+
+data class DupeUiState(
+    val rootPath: String = "",
+    val minSize: Long = 1024L,
+    val running: Boolean = false,
+    val started: Boolean = false,
+    val scanned: Long = 0,
+    val phase: Int = 0,
+    val groups: List<DupeGroup> = emptyList(),
+    val wasted: Long = 0,
+    val selected: Set<String> = emptySet(),
+)

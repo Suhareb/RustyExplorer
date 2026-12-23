@@ -5,6 +5,10 @@
 //! The engine only handles real filesystem paths; content URIs and
 //! file descriptors are handled by the Kotlin storage providers.
 
+pub mod analyze;
+pub mod archive;
+pub mod bulk;
+pub mod dupes;
 pub mod fs;
 pub mod hash;
 pub mod jobs;

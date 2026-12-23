@@ -54,6 +54,38 @@ impl SearchCtl {
     }
 }
 
+/// Optional extra filters. A folder never matches when a size filter is set.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Filters {
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub after_ms: Option<i64>,
+    pub before_ms: Option<i64>,
+}
+
+impl Filters {
+    pub fn any(&self) -> bool {
+        self.min_size.is_some() || self.max_size.is_some() || self.after_ms.is_some() || self.before_ms.is_some()
+    }
+    fn size_set(&self) -> bool {
+        self.min_size.is_some() || self.max_size.is_some()
+    }
+    fn accepts(&self, kind: Kind, size: u64, modified_ms: i64) -> bool {
+        if self.size_set() {
+            if kind != Kind::File {
+                return false;
+            }
+            if self.min_size.map_or(false, |m| size < m) || self.max_size.map_or(false, |m| size > m) {
+                return false;
+            }
+        }
+        if self.after_ms.map_or(false, |a| modified_ms < a) || self.before_ms.map_or(false, |b| modified_ms > b) {
+            return false;
+        }
+        true
+    }
+}
+
 fn ext_of(name: &str) -> Option<&str> {
     name.rsplit_once('.').map(|(_, e)| e)
 }
@@ -63,9 +95,21 @@ fn ext_of(name: &str) -> Option<&str> {
 /// extensions matches nothing. Symlinked folders are not followed; unreadable
 /// folders are skipped.
 pub fn run(root: PathBuf, query: String, exts: Vec<String>, hidden: bool, ctl: Arc<SearchCtl>) {
+    run_with(root, query, exts, hidden, Filters::default(), ctl)
+}
+
+/// [`run`] with size/date filters. With filters set, an empty query and no extensions match everything that passes them.
+pub fn run_with(
+    root: PathBuf,
+    query: String,
+    exts: Vec<String>,
+    hidden: bool,
+    filters: Filters,
+    ctl: Arc<SearchCtl>,
+) {
     let query = query.to_lowercase();
     let exts: Vec<String> = exts.into_iter().map(|e| e.to_lowercase()).collect();
-    if !(query.is_empty() && exts.is_empty()) {
+    if !(query.is_empty() && exts.is_empty() && !filters.any()) {
         let mut stack = vec![root];
         let mut batch: Vec<Hit> = Vec::new();
         let flush = |batch: &mut Vec<Hit>| {
@@ -94,7 +138,7 @@ pub fn run(root: PathBuf, query: String, exts: Vec<String>, hidden: bool, ctl: A
                 let ext_ok = exts.is_empty()
                     || (e.kind == Kind::File
                         && ext_of(&lower).map_or(false, |x| exts.iter().any(|w| w == x)));
-                if name_ok && ext_ok {
+                if name_ok && ext_ok && filters.accepts(e.kind, e.size, e.modified_ms) {
                     batch.push(Hit {
                         path: item.path().to_string_lossy().into_owned(),
                         kind: e.kind,
@@ -170,6 +214,31 @@ mod tests {
     fn empty_query_and_no_filter_matches_nothing() {
         let d = fixture();
         assert!(search(d.path(), "", &[], true).is_empty());
+    }
+
+    #[test]
+    fn size_and_date_filters() {
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("small.bin"), vec![0u8; 10]).unwrap();
+        fs::write(d.path().join("big.bin"), vec![0u8; 5000]).unwrap();
+        fs::create_dir(d.path().join("folder")).unwrap();
+        let run_f = |f: Filters| {
+            let ctl = Arc::new(SearchCtl::new());
+            run_with(d.path().to_path_buf(), String::new(), vec![], false, f, ctl.clone());
+            let mut n: Vec<String> = ctl
+                .poll()
+                .lines()
+                .skip(1)
+                .map(|l| l.split('\t').next().unwrap().rsplit('/').next().unwrap().to_string())
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(run_f(Filters { min_size: Some(1000), ..Default::default() }), ["big.bin"]);
+        assert_eq!(run_f(Filters { max_size: Some(100), ..Default::default() }), ["small.bin"]);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        assert_eq!(run_f(Filters { after_ms: Some(now - 60_000), ..Default::default() }).len(), 3);
+        assert!(run_f(Filters { before_ms: Some(now - 3_600_000), ..Default::default() }).is_empty());
     }
 
     #[test]

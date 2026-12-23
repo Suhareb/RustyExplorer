@@ -70,6 +70,23 @@ fun HomeScreen(
             items(state.roots, key = { it.path }) { r -> StorageCard(r) { vm.openPath(r.path) } }
             item { SectionTitle("Quick access") }
             item { QuickAccess(state, vm) }
+            item { SectionTitle("Tools") }
+            item {
+                PathRow(
+                    icon = R.drawable.ic_analytics,
+                    title = "Storage analysis",
+                    subtitle = "See what takes up space",
+                    onClick = { vm.openAnalyzer() },
+                )
+            }
+            item {
+                PathRow(
+                    icon = R.drawable.ic_copy,
+                    title = "Duplicate finder",
+                    subtitle = "Find identical files and choose what to remove",
+                    onClick = { vm.openDuplicates() },
+                )
+            }
             if (prefs.favourites.isNotEmpty()) {
                 item { SectionTitle("Favourites") }
                 items(prefs.favourites, key = { it }) { path ->
@@ -91,7 +108,7 @@ fun HomeScreen(
                         TextButton(onClick = { vm.setDestination(Destination.RECENT) }) { Text("See all") }
                     }
                 }
-                items(state.recents.take(5), key = { it.id }) { e -> RecentRow(e) { vm.openFile(e.id) } }
+                items(state.recents.take(5), key = { it.id }) { e -> RecentRow(e) { vm.openAny(e.id) } }
             }
         }
     }
