@@ -18,8 +18,12 @@ android {
         applicationId = "com.suhareb.rustyexplorer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.02"
+        // CI sets these so each GitHub release has a higher version than the last (the in-app updater compares them).
+        // Local builds keep your values.
+        versionCode = System.getenv("RUSTY_VERSION_CODE")?.toIntOrNull() ?: 2
+        versionName = System.getenv("RUSTY_VERSION_NAME") ?: "1.02"
+        // GitHub Actions provides GITHUB_REPOSITORY ("owner/name"); the updater uses it unless you override it in Settings.
+        buildConfigField("String", "UPDATE_REPO", "\"${System.getenv("GITHUB_REPOSITORY") ?: ""}\"")
         ndk { abiFilters += rustAbis }
     }
 
@@ -50,7 +54,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        aidl = true        // Shizuku file service interface
+        buildConfig = true // version and update repository for the updater
+    }
 
     sourceSets {
         getByName("main") {
@@ -106,6 +114,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.datastore.preferences)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
