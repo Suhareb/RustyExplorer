@@ -18,8 +18,8 @@ android {
         applicationId = "com.suhareb.rustyexplorer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 1
+        versionName = "1.01"
         ndk { abiFilters += rustAbis }
     }
 
