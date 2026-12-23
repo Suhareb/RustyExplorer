@@ -4,11 +4,16 @@ on:
   push:
     branches: ['**']
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
 
 concurrency:
-  group: android-build-${{ github.ref }}
+  group: android-build-${{ github.event.release.tag_name || github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: write
 
 env:
   NDK_VERSION: 27.2.12479018
@@ -64,7 +69,7 @@ jobs:
       - name: Kotlin unit tests, Rust cross-compile and debug APK
         run: ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
 
-      - name: Verify the APK contains the Rust library for every ABI
+      - name: Verify debug APK contains Rust library for every ABI
         run: |
           APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
           echo "Inspecting $APK"
@@ -79,59 +84,44 @@ jobs:
           name: RustyExplorer-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 14
 
-  # Release build: enable by adding repository secrets RUSTY_KEYSTORE_BASE64,
-  # RUSTY_KEYSTORE_PASSWORD, RUSTY_KEY_ALIAS, RUSTY_KEY_PASSWORD, then run this
-  # workflow manually. Skipped automatically when the secrets are absent.
-  release:
-    if: github.event_name == 'workflow_dispatch'
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check for signing secrets
-        id: secrets
-        env:
-          KS: ${{ secrets.RUSTY_KEYSTORE_BASE64 }}
+      - name: Build release APK
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        run: ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Stage release APK
+        id: stage
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         run: |
-          if [ -n "$KS" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "No signing secrets configured; skipping release build."; fi
-      - uses: actions/setup-java@v4
-        if: steps.secrets.outputs.present == 'true'
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install SDK and NDK
-        if: steps.secrets.outputs.present == 'true'
-        run: |
-          SDKM=$(ls -d "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
-          yes | "${SDKM}" --licenses > /dev/null || true
-          "${SDKM}" "platforms;android-36" "build-tools;36.0.0" "ndk;${NDK_VERSION}"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.secrets.outputs.present == 'true'
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - uses: taiki-e/install-action@v2
-        if: steps.secrets.outputs.present == 'true'
-        with:
-          tool: cargo-ndk
-      - uses: gradle/actions/setup-gradle@v4
-        if: steps.secrets.outputs.present == 'true'
-      - name: Build signed release APK
-        if: steps.secrets.outputs.present == 'true'
-        env:
-          KS: ${{ secrets.RUSTY_KEYSTORE_BASE64 }}
-          RUSTY_KEYSTORE_PASSWORD: ${{ secrets.RUSTY_KEYSTORE_PASSWORD }}
-          RUSTY_KEY_ALIAS: ${{ secrets.RUSTY_KEY_ALIAS }}
-          RUSTY_KEY_PASSWORD: ${{ secrets.RUSTY_KEY_PASSWORD }}
-        run: |
-          echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
-          export RUSTY_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
-          chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease
-      - uses: actions/upload-artifact@v4
-        if: steps.secrets.outputs.present == 'true'
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          test -n "$APK_SRC"
+          echo "Inspecting $APK_SRC"
+          unzip -l "$APK_SRC" | grep librusty_engine.so
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -l "$APK_SRC" | grep -q "lib/${abi}/librusty_engine.so" || { echo "Missing $abi"; exit 1; }
+          done
+          mkdir -p dist
+          cp "$APK_SRC" "dist/RustyExplorer.apk"
+
+          TAG="${{ github.event.release.tag_name }}"
+          if [[ -n "$TAG" && "$TAG" == v* ]]; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload release APK artifact
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
         with:
           name: RustyExplorer-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: dist/RustyExplorer.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach APK to GitHub Release
+        if: steps.stage.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/RustyExplorer.apk
