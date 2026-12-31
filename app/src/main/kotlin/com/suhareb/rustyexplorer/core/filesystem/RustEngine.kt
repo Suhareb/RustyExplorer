@@ -78,4 +78,21 @@ object RustEngine {
 
     /** Renames all or none. Returns the new paths (escaped, newline separated). */
     external fun bulkRename(paths: String, template: String, start: Long): String
+
+    // ---- network storage (profile = escaped, tab-separated connection string) ----
+    external fun netList(profile: String, path: String): String
+
+    external fun netMkdir(profile: String, path: String)
+
+    external fun netRename(profile: String, from: String, to: String)
+
+    /** Closes cached browsing connections (call after a password or host key changes). */
+    external fun netForget()
+
+    /** Starts a background upload; poll it with [pollOp]. Returns -1 if it could not start. */
+    external fun netStartUpload(profile: String, sources: String, destDir: String, conflict: Int): Long
+
+    external fun netStartDownload(profile: String, sources: String, destDir: String, conflict: Int): Long
+
+    external fun netStartDelete(profile: String, paths: String): Long
 }

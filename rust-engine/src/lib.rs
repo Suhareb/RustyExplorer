@@ -12,6 +12,7 @@ pub mod dupes;
 pub mod fs;
 pub mod hash;
 pub mod jobs;
+pub mod net;
 pub mod ops;
 pub mod search;
 

@@ -1,6 +1,6 @@
 [package]
 name = "rusty-engine"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "Filesystem engine for Rusty Explorer (Android)"
@@ -12,6 +12,16 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 jni = "0.21"
 sha2 = "0.10"
+suppaftp = "13"
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2"] }
+russh-sftp = "4"
+webpki-roots = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+quick-xml = "0.43"
+smb = "0.13"
+futures-util = "0.3"
+time = "0.3"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "io-util", "net", "time", "sync", "macros"] }
 zip = { version = "2", default-features = false, features = ["deflate", "time"] }
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

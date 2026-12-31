@@ -49,6 +49,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun DialogHost(state: ExplorerState, vm: ExplorerViewModel) {
     state.op?.let { OpDialog(it, vm::cancelOp) }
+    state.trust?.let { TrustDialog(it, vm) }
     when (val d = state.dialog) {
         null -> Unit
         is DialogState.Rename -> NameDialog(
@@ -73,6 +74,7 @@ fun DialogHost(state: ExplorerState, vm: ExplorerViewModel) {
         is DialogState.Report -> ReportDialog(d, vm::dismissDialog)
         is DialogState.Zip -> ZipDialog(d, { name, level -> vm.createZip(d.paths, name, level) }, vm::dismissDialog)
         is DialogState.BulkRename -> BulkRenameDialog(d, { t, n -> vm.bulkRename(d.paths, t, n) }, vm::dismissDialog)
+        is DialogState.Connection -> ConnectionDialog(d, vm)
     }
 }
 

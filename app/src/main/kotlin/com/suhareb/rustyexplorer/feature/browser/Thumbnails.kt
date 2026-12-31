@@ -91,7 +91,7 @@ object Thumbnails {
 @Composable
 fun Thumb(e: StorageEntry, mediaSize: Dp, iconSize: Dp) {
     val category = if (e.isDirectory || e.isSymlink) null else FileCategory.of(e.name)
-    val isMedia = (category == FileCategory.IMAGES || category == FileCategory.VIDEOS) && !e.id.startsWith("content:")
+    val isMedia = (category == FileCategory.IMAGES || category == FileCategory.VIDEOS) && !e.id.startsWith("content:") && !e.id.startsWith("net:")
     if (isMedia) {
         val px = with(LocalDensity.current) { mediaSize.roundToPx() * 2 }
         val bitmap by produceState<Bitmap?>(null, e.id, e.modifiedMillis, px) {

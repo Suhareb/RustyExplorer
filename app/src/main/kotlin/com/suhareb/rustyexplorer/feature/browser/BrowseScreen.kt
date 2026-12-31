@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.suhareb.rustyexplorer.R
+import com.suhareb.rustyexplorer.core.network.NetId
 import com.suhareb.rustyexplorer.core.storage.StorageEntry
 import com.suhareb.rustyexplorer.core.storage.isRestrictedPath
 import com.suhareb.rustyexplorer.data.Prefs
@@ -251,7 +252,7 @@ private fun RowScope.NormalActions(tab: TabState, prefs: Prefs, vm: ExplorerView
         Spacer(Modifier.width(8.dp))
     }
     Breadcrumbs(tab.crumbs, vm::navigateToCrumb, Modifier.weight(1f))
-    if (tab.canModify) IconAction(R.drawable.ic_search, "Search", vm::openSearch)
+    if (tab.canModify && !tab.isRemote) IconAction(R.drawable.ic_search, "Search", vm::openSearch)
     val grid = prefs.viewMode == ViewMode.GRID
     IconAction(
         if (grid) R.drawable.ic_view_list else R.drawable.ic_grid_view,
@@ -290,11 +291,13 @@ private fun RowScope.NormalActions(tab: TabState, prefs: Prefs, vm: ExplorerView
             HorizontalDivider()
             if (tab.canModify) {
                 DropdownMenuItem(text = { Text("New folder") }, onClick = { menu = false; vm.requestNewFolder() })
-                val fav = tab.location in prefs.favourites
-                DropdownMenuItem(
-                    text = { Text(if (fav) "Remove folder from favourites" else "Add folder to favourites") },
-                    onClick = { menu = false; vm.toggleFavourite(tab.location) },
-                )
+                if (!tab.isRemote) {
+                    val fav = tab.location in prefs.favourites
+                    DropdownMenuItem(
+                        text = { Text(if (fav) "Remove folder from favourites" else "Add folder to favourites") },
+                        onClick = { menu = false; vm.toggleFavourite(tab.location) },
+                    )
+                }
             }
             DropdownMenuItem(text = { Text("Refresh") }, onClick = { menu = false; vm.refresh() })
         }
@@ -497,7 +500,13 @@ private fun PasteBar(clip: Clipboard?, tab: TabState, vm: ExplorerViewModel) {
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyMedium,
             )
-            TextButton(onClick = vm::pasteHere) { Text("Paste here") }
+            val fromServer = NetId.isNet(clip.paths.first())
+            TextButton(onClick = vm::pasteHere) {
+                Text(if (tab.isRemote) "Upload here" else if (fromServer) "Download here" else "Paste here")
+            }
+            if (tab.isRemote && !fromServer && !clip.move) {
+                TextButton(onClick = vm::pasteAsZip) { Text("As ZIP") }
+            }
             IconAction(R.drawable.ic_close, "Clear clipboard", vm::clearClipboard)
         }
     }

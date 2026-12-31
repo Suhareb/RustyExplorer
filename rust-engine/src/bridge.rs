@@ -417,3 +417,149 @@ pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine
         None => std::ptr::null_mut(),
     }
 }
+
+// ---- Phase 5: network storage ---------------------------------------------------------------
+
+fn parse_profile(env: &mut JNIEnv, s: &JString) -> Result<crate::net::Profile, String> {
+    let wire = read_str(env, s)?;
+    crate::net::Profile::parse(&wire)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_netList<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    profile: JString<'l>,
+    path: JString<'l>,
+) -> jstring {
+    let out = run(&mut env, |env| {
+        let p = parse_profile(env, &profile)?;
+        let path = read_str(env, &path)?;
+        let entries = crate::net::with_conn(&p, |r| r.list(&crate::net::norm(&path))).map_err(|e| e.to_string())?;
+        Ok(crate::fs::encode(&entries))
+    });
+    match out {
+        Some(s) => to_jstring(&mut env, s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_netMkdir<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    profile: JString<'l>,
+    path: JString<'l>,
+) {
+    let _ = run(&mut env, |env| {
+        let p = parse_profile(env, &profile)?;
+        let path = read_str(env, &path)?;
+        crate::net::with_conn(&p, |r| r.mkdir(&crate::net::norm(&path))).map_err(|e| e.to_string())
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_netRename<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    profile: JString<'l>,
+    from: JString<'l>,
+    to: JString<'l>,
+) {
+    let _ = run(&mut env, |env| {
+        let p = parse_profile(env, &profile)?;
+        let from = crate::net::norm(&read_str(env, &from)?);
+        let to = crate::net::norm(&read_str(env, &to)?);
+        crate::net::with_conn(&p, |r| {
+            if r.stat(&to)?.is_some() {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "an item with that name already exists"));
+            }
+            r.rename(&from, &to)
+        })
+        .map_err(|e| e.to_string())
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_netForget<'l>(
+    _env: JNIEnv<'l>,
+    _this: JObject<'l>,
+) {
+    crate::net::forget_all();
+}
+
+fn start_net_job<F>(env: &mut JNIEnv, name: &str, work: F) -> jlong
+where
+    F: FnOnce(Arc<OpCtl>) + Send + 'static,
+{
+    let _ = env;
+    let ctl = Arc::new(OpCtl::new());
+    let id = jobs::register(Job::Op(ctl.clone()));
+    let worker = ctl.clone();
+    let finisher = ctl.clone();
+    if let Err(e) = spawn_named(name, move || {
+        work(worker);
+        finisher.mark_finished();
+    }) {
+        jobs::release(id);
+        let _ = e;
+        return -1;
+    }
+    id as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_netStartUpload<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    profile: JString<'l>,
+    sources: JString<'l>,
+    dest_dir: JString<'l>,
+    conflict: jni::sys::jint,
+) -> jlong {
+    run(&mut env, |env| {
+        let p = parse_profile(env, &profile)?;
+        let srcs: Vec<PathBuf> = split_paths(&read_str(env, &sources)?).into_iter().map(PathBuf::from).collect();
+        let dest = read_str(env, &dest_dir)?;
+        let policy = Conflict::from_i32(conflict);
+        let id = start_net_job(env, "rusty-net-up", move |ctl| crate::net::upload_job(&p, &srcs, &dest, policy, &ctl));
+        if id < 0 { Err("could not start the transfer".to_string()) } else { Ok(id) }
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_netStartDownload<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    profile: JString<'l>,
+    sources: JString<'l>,
+    dest_dir: JString<'l>,
+    conflict: jni::sys::jint,
+) -> jlong {
+    run(&mut env, |env| {
+        let p = parse_profile(env, &profile)?;
+        let srcs = split_paths(&read_str(env, &sources)?);
+        let dest = PathBuf::from(read_str(env, &dest_dir)?);
+        let policy = Conflict::from_i32(conflict);
+        let id = start_net_job(env, "rusty-net-down", move |ctl| crate::net::download_job(&p, &srcs, &dest, policy, &ctl));
+        if id < 0 { Err("could not start the transfer".to_string()) } else { Ok(id) }
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_suhareb_rustyexplorer_core_filesystem_RustEngine_netStartDelete<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    profile: JString<'l>,
+    paths: JString<'l>,
+) -> jlong {
+    run(&mut env, |env| {
+        let p = parse_profile(env, &profile)?;
+        let list = split_paths(&read_str(env, &paths)?);
+        let id = start_net_job(env, "rusty-net-del", move |ctl| crate::net::delete_job(&p, &list, &ctl));
+        if id < 0 { Err("could not start the operation".to_string()) } else { Ok(id) }
+    })
+    .unwrap_or(-1)
+}

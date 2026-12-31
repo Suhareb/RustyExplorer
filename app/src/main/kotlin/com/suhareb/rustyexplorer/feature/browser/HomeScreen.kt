@@ -86,6 +86,22 @@ fun HomeScreen(
             }
             item {
                 PathRow(
+                    icon = R.drawable.ic_cloud,
+                    title = "Network storage",
+                    subtitle = "SMB, SFTP, FTP and WebDAV servers",
+                    onClick = { vm.setDestination(Destination.NETWORK) },
+                )
+            }
+            item {
+                PathRow(
+                    icon = R.drawable.ic_swap,
+                    title = "Transfers",
+                    subtitle = if (state.activeTransfers > 0) "${state.activeTransfers} in progress" else "Uploads and downloads",
+                    onClick = { vm.setDestination(Destination.TRANSFERS) },
+                )
+            }
+            item {
+                PathRow(
                     icon = R.drawable.ic_copy,
                     title = "Duplicate finder",
                     subtitle = "Find identical files and choose what to remove",

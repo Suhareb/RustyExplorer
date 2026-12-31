@@ -1,5 +1,7 @@
 package com.suhareb.rustyexplorer.core.filesystem
 
+import com.suhareb.rustyexplorer.core.network.NetId
+import com.suhareb.rustyexplorer.core.network.ProfileStore
 import com.suhareb.rustyexplorer.core.storage.isRestrictedPath
 import com.suhareb.rustyexplorer.shizuku.IFileService
 import com.suhareb.rustyexplorer.shizuku.SHIZUKU_NEEDED
@@ -45,8 +47,37 @@ class ShizukuBackend(private val svc: IFileService) : FileBackend {
     override fun createFolder(parent: String, name: String): String = unwrapShizuku(svc.createFolder(parent, name))
 }
 
+/** Rename and new-folder on network servers; copying and deleting there go through the transfer jobs instead. */
+object NetBackend : FileBackend {
+    private fun wire(id: String): String {
+        val pid = NetId.profileOf(id) ?: throw IOException("Unknown connection")
+        val profile = ProfileStore.find(pid) ?: throw IOException("This connection was deleted")
+        return ProfileStore.wire(profile)
+    }
+
+    override fun startOp(kind: Int, sources: String, destDir: String, conflict: Int, level: Int, only: String): Long =
+        throw IOException("This operation isn't available on network locations")
+
+    override fun pollOp(id: Long): String = throw IOException("Unknown job")
+    override fun cancelJob(id: Long) = Unit
+    override fun releaseJob(id: Long) = Unit
+
+    override fun renamePath(path: String, newName: String): String {
+        val parent = NetId.parentOf(path)
+        val target = NetId.child(parent, newName)
+        RustEngine.netRename(wire(path), NetId.pathOf(path), NetId.pathOf(target))
+        return target
+    }
+
+    override fun createFolder(parent: String, name: String): String {
+        RustEngine.netMkdir(wire(parent), NetId.pathOf(NetId.child(parent, name)))
+        return NetId.child(parent, name)
+    }
+}
+
 /** Rust for normal paths; Shizuku for Android/data and Android/obb, or an error explaining why not. */
 fun backendFor(paths: List<String>): FileBackend {
+    if (paths.any { NetId.isNet(it) }) return NetBackend
     if (paths.none { it.isNotBlank() && isRestrictedPath(it) }) return RustBackend
     val svc = ShizukuManager.service() ?: throw IOException(SHIZUKU_NEEDED)
     return ShizukuBackend(svc)

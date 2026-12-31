@@ -16,6 +16,16 @@ import com.suhareb.rustyexplorer.core.storage.DirectStorageProvider
 import com.suhareb.rustyexplorer.core.storage.SafStorageProvider
 import com.suhareb.rustyexplorer.core.storage.ShizukuStorageProvider
 import com.suhareb.rustyexplorer.core.storage.StorageEntry
+import com.suhareb.rustyexplorer.core.filesystem.EngineCodec
+import com.suhareb.rustyexplorer.core.filesystem.RustBackend
+import com.suhareb.rustyexplorer.core.network.ConnectionProfile
+import com.suhareb.rustyexplorer.core.network.NetId
+import com.suhareb.rustyexplorer.core.network.ProfileStore
+import com.suhareb.rustyexplorer.core.network.TransferItem
+import com.suhareb.rustyexplorer.core.network.TransferKind
+import com.suhareb.rustyexplorer.core.network.TransferManager
+import com.suhareb.rustyexplorer.core.network.parseHostKeyIssue
+import com.suhareb.rustyexplorer.core.storage.NetworkStorageProvider
 import com.suhareb.rustyexplorer.core.storage.StorageProvider
 import com.suhareb.rustyexplorer.core.storage.isRestrictedPath
 import com.suhareb.rustyexplorer.core.update.UpdateManager
@@ -53,6 +63,7 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
     private val direct = DirectStorageProvider()
     private val providers: Map<String, StorageProvider> =
         listOf(direct, SafStorageProvider(app), ShizukuStorageProvider()).associateBy { it.id }
+    private val network = NetworkStorageProvider()
     private val repo = PrefsRepository(app)
 
     val prefs: StateFlow<Prefs> = repo.flow.stateIn(viewModelScope, SharingStarted.Eagerly, Prefs())
@@ -86,6 +97,15 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             prefs.map { it.recents }.distinctUntilChanged().collect { refreshRecents(it) }
         }
         ShizukuManager.init(app)
+        ProfileStore.init(app)
+        TransferManager.init(app)
+        viewModelScope.launch {
+            ProfileStore.profiles.collect { list -> _state.update { it.copy(connections = list) } }
+        }
+        viewModelScope.launch {
+            TransferManager.items.map { l -> l.count { it.isActive } }.distinctUntilChanged()
+                .collect { n -> _state.update { it.copy(activeTransfers = n) } }
+        }
         viewModelScope.launch {
             ShizukuManager.state.collect { sz ->
                 val wasReady = _state.value.shizuku.ready
@@ -222,7 +242,12 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             }
             navigate(tab.id, crumbs)
         } else if (tab.canModify) {
-            if (isRestrictedPath(entry.id)) openRestrictedFile(entry.id) else openAny(entry.id)
+            when {
+                entry.isDirectory -> Unit
+                tab.isRemote -> openRemoteFile(entry)
+                isRestrictedPath(entry.id) -> openRestrictedFile(entry.id)
+                else -> openAny(entry.id)
+            }
         } else {
             showMessage("Opening files from granted folders isn't supported yet.")
         }
@@ -242,6 +267,10 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Always hands the file to another app. */
     fun openExternal(path: String) {
+        if (NetId.isNet(path)) {
+            showMessage("Download the file first")
+            return
+        }
         viewModelScope.launch { repo.addRecent(path) }
         _effects.tryEmit(UiEffect.OpenFile(path))
     }
@@ -316,19 +345,28 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadTab(id: Long) {
         val tab = _state.value.tabs.firstOrNull { it.id == id } ?: return
-        val provider = if (tab.providerId == DirectStorageProvider.ID && isRestrictedPath(tab.location)) {
-            providers.getValue(ShizukuStorageProvider.ID)
-        } else {
-            providers.getValue(tab.providerId)
+        val provider = when {
+            tab.isRemote -> network
+            tab.providerId == DirectStorageProvider.ID && isRestrictedPath(tab.location) -> providers.getValue(ShizukuStorageProvider.ID)
+            else -> providers.getValue(tab.providerId)
         }
         listJobs.remove(id)?.cancel()
         updateTab(id) { it.copy(loading = true, error = null) }
         listJobs[id] = viewModelScope.launch {
             val r = provider.list(tab.location)
+            val issue = r.exceptionOrNull()?.message?.let { parseHostKeyIssue(it) }
+            if (issue != null) {
+                _state.update { it.copy(trust = TrustPrompt(tab.providerId.removePrefix(REMOTE_PREFIX), issue)) }
+            }
             updateTab(id) { t ->
                 r.fold(
                     onSuccess = { t.copy(listing = it, loading = false, error = null) },
-                    onFailure = { t.copy(listing = emptyList(), loading = false, error = it.message ?: it.toString()) },
+                    onFailure = {
+                        t.copy(
+                            listing = emptyList(), loading = false,
+                            error = if (issue != null) "Confirm the server's identity to continue." else it.message ?: it.toString(),
+                        )
+                    },
                 )
             }
         }
@@ -372,6 +410,10 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
     fun openSearch() {
         val t = _state.value.tab ?: return
         if (!t.canModify) return
+        if (t.isRemote) {
+            showMessage("Search isn't available on servers yet")
+            return
+        }
         if (isRestrictedPath(t.location)) {
             showMessage("Search isn't available in Android/data and Android/obb yet")
             return
@@ -458,15 +500,88 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             showMessage("Open a folder to paste into")
             return
         }
+        if (NetId.isNet(clip.paths.first()) && tab.isRemote) {
+            showMessage("Copying between two servers isn't supported. Download first, then upload.")
+            return
+        }
         viewModelScope.launch {
-            val existing = (if (isRestrictedPath(tab.location)) providers.getValue(ShizukuStorageProvider.ID) else direct).list(tab.location).getOrNull()?.map { it.name }?.toSet().orEmpty()
+            val lister: StorageProvider = when {
+                tab.isRemote -> network
+                isRestrictedPath(tab.location) -> providers.getValue(ShizukuStorageProvider.ID)
+                else -> direct
+            }
+            val existing = lister.list(tab.location).getOrNull()?.map { it.name }?.toSet().orEmpty()
             val conflicts = clip.paths.map { File(it).name }.filter { it in existing }
             if (conflicts.isEmpty()) {
-                startOp(if (clip.move) OpKind.MOVE else OpKind.COPY, clip.paths, tab.location, ConflictPolicy.SKIP)
+                performPaste(clip, tab, ConflictPolicy.SKIP)
             } else {
                 _state.update { it.copy(dialog = DialogState.Conflict(conflicts)) }
             }
         }
+    }
+
+    /** Uploads local items to the open server folder as a single ZIP file. */
+    fun pasteAsZip() {
+        val s = _state.value
+        val clip = s.clipboard ?: return
+        val tab = s.tab ?: return
+        if (!tab.isRemote || tab.search != null || NetId.isNet(clip.paths.first())) {
+            showMessage("Open a server folder to upload into")
+            return
+        }
+        performPaste(clip, tab, ConflictPolicy.KEEP_BOTH, zip = true)
+    }
+
+    private fun performPaste(clip: Clipboard, tab: TabState, policy: ConflictPolicy, zip: Boolean = false) {
+        val fromServer = NetId.isNet(clip.paths.first())
+        when {
+            tab.isRemote -> enqueueUpload(clip, tab, policy, zip)
+            fromServer -> enqueueDownload(clip, tab, policy)
+            else -> startOp(if (clip.move) OpKind.MOVE else OpKind.COPY, clip.paths, tab.location, policy)
+        }
+    }
+
+    private fun enqueueUpload(clip: Clipboard, tab: TabState, policy: ConflictPolicy, zip: Boolean) {
+        val pid = tab.providerId.removePrefix(REMOTE_PREFIX)
+        val profile = ProfileStore.find(pid) ?: run {
+            showMessage("This connection was deleted")
+            return
+        }
+        val zipName = if (zip) {
+            (if (clip.paths.size == 1) File(clip.paths[0]).name.substringBeforeLast('.', File(clip.paths[0]).name) else "Archive") + ".zip"
+        } else {
+            null
+        }
+        val what = zipName ?: if (clip.paths.size == 1) File(clip.paths[0]).name else "${clip.paths.size} items"
+        TransferManager.enqueue(
+            TransferItem(
+                id = 0, kind = TransferKind.UPLOAD, profileId = pid, profileName = profile.name,
+                sources = clip.paths, destDir = NetId.pathOf(tab.location), label = "Upload · $what",
+                policy = policy, deleteSourcesAfter = clip.move, zipName = zipName,
+            )
+        )
+        _state.update { it.copy(clipboard = if (clip.move) null else it.clipboard) }
+        showMessage("Added to Transfers")
+        _effects.tryEmit(UiEffect.RequestNotifications)
+    }
+
+    private fun enqueueDownload(clip: Clipboard, tab: TabState, policy: ConflictPolicy) {
+        val pid = NetId.profileOf(clip.paths.first()) ?: return
+        val profile = ProfileStore.find(pid) ?: run {
+            showMessage("This connection was deleted")
+            return
+        }
+        val what = if (clip.paths.size == 1) File(clip.paths[0]).name else "${clip.paths.size} items"
+        TransferManager.enqueue(
+            TransferItem(
+                id = 0, kind = TransferKind.DOWNLOAD, profileId = pid, profileName = profile.name,
+                sources = clip.paths.map { NetId.pathOf(it) }, destDir = tab.location, label = "Download · $what",
+                policy = policy, deleteSourcesAfter = clip.move,
+            )
+        )
+        _state.update { it.copy(clipboard = if (clip.move) null else it.clipboard) }
+        showMessage("Added to Transfers")
+        _effects.tryEmit(UiEffect.RequestNotifications)
     }
 
     /** Answer to the conflict dialog; null cancels the paste. */
@@ -476,7 +591,7 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
         val tab = s.tab
         dismissDialog()
         if (policy == null || clip == null || tab == null) return
-        startOp(if (clip.move) OpKind.MOVE else OpKind.COPY, clip.paths, tab.location, policy)
+        performPaste(clip, tab, policy)
     }
 
     fun requestDelete() {
@@ -486,6 +601,10 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun confirmDelete(paths: List<String>) {
         dismissDialog()
+        if (paths.firstOrNull()?.let { NetId.isNet(it) } == true) {
+            deleteOnServer(paths)
+            return
+        }
         startOp(OpKind.DELETE, paths, "", ConflictPolicy.SKIP)
     }
 
@@ -591,11 +710,15 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun requestProperties() {
         val e = selectedEntries().singleOrNull() ?: return
-        _state.update { it.copy(dialog = DialogState.Properties(e, canHash = _state.value.tab?.canModify == true && !isRestrictedPath(e.id))) }
+        _state.update { it.copy(dialog = DialogState.Properties(e, canHash = _state.value.tab?.canModify == true && !isRestrictedPath(e.id) && !NetId.isNet(e.id))) }
     }
 
     fun shareSelection() {
         val entries = selectedEntries()
+        if (entries.any { NetId.isNet(it.id) }) {
+            showMessage("Download files first to share them")
+            return
+        }
         val files = entries.filter { !it.isDirectory }.map { it.id }
         if (files.isEmpty()) {
             showMessage("Select files to share; folders can't be shared")
@@ -649,6 +772,10 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Extracts into a new folder next to the archive, so nothing existing is touched. */
     fun extractFrom(archivePath: String, only: List<String> = emptyList()) {
+        if (NetId.isNet(archivePath)) {
+            showMessage("Download the archive first, then extract it")
+            return
+        }
         val parent = File(archivePath).parentFile ?: return
         val dest = uniqueDir(parent, archiveStem(File(archivePath).name))
         startOp(
@@ -671,6 +798,10 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
     fun requestZip() {
         val paths = selectedEntries().map { it.id }
         if (paths.isEmpty()) return
+        if (paths.any { NetId.isNet(it) }) {
+            showMessage("Compressing isn't available on servers. Download the files first.")
+            return
+        }
         val suggested = if (paths.size == 1) File(paths[0]).name.substringBeforeLast('.', File(paths[0]).name) else "Archive"
         _state.update { it.copy(dialog = DialogState.Zip(paths, suggested)) }
     }
@@ -690,6 +821,10 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun requestBulkRename() {
         val paths = selectedEntries().map { it.id }
+        if (paths.any { NetId.isNet(it) }) {
+            showMessage("Renaming several items at once isn't available on servers yet")
+            return
+        }
         if (paths.size >= 2) _state.update { it.copy(dialog = DialogState.BulkRename(paths)) }
     }
 
@@ -940,13 +1075,149 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
         setUpdate(UpdateUiState())
     }
 
+    // ---- network storage -------------------------------------------------------------------------
+
+    fun openConnection(profileId: String) {
+        val p = ProfileStore.find(profileId) ?: return
+        val crumbs = mutableListOf(Crumb(p.name, NetId.make(p.id, "/")))
+        var path = ""
+        p.startPath.split('/').filter { it.isNotEmpty() }.forEach { seg ->
+            path += "/$seg"
+            crumbs += Crumb(seg, NetId.make(p.id, path))
+        }
+        addTab(crumbs, REMOTE_PREFIX + p.id)
+        setDestination(Destination.BROWSE)
+    }
+
+    fun requestConnectionDialog(profile: ConnectionProfile?) {
+        _state.update { it.copy(dialog = DialogState.Connection(profile)) }
+    }
+
+    /** Saves a connection. A new one is opened straight away, which also checks that it works. */
+    fun saveConnection(profile: ConnectionProfile, password: String?, openAfter: Boolean) {
+        val saved = ProfileStore.save(profile, password)
+        dismissDialog()
+        viewModelScope.launch(Dispatchers.IO) { runCatching { RustEngine.netForget() } }
+        _state.value.tabs.filter { it.providerId == REMOTE_PREFIX + saved.id }.forEach { loadTab(it.id) }
+        if (openAfter) openConnection(saved.id)
+    }
+
+    fun deleteConnection(id: String) {
+        _state.value.tabs.filter { it.providerId == REMOTE_PREFIX + id }.forEach { closeTab(it.id) }
+        ProfileStore.delete(id)
+        viewModelScope.launch(Dispatchers.IO) { runCatching { RustEngine.netForget() } }
+    }
+
+    /** The user accepted the server's key fingerprint. */
+    fun trustHostKey() {
+        val t = _state.value.trust ?: return
+        ProfileStore.setHostKey(t.profileId, t.issue.fingerprint)
+        _state.update { it.copy(trust = null) }
+        viewModelScope.launch(Dispatchers.IO) { runCatching { RustEngine.netForget() } }
+        _state.value.tabs.filter { it.providerId == REMOTE_PREFIX + t.profileId }.forEach { loadTab(it.id) }
+    }
+
+    fun dismissTrust() = _state.update { it.copy(trust = null) }
+
+    fun pauseTransfer(id: Long) = TransferManager.pause(id)
+    fun resumeTransfer(id: Long) = TransferManager.resume(id)
+    fun cancelTransfer(id: Long) = TransferManager.cancel(id)
+    fun removeTransfer(id: Long) = TransferManager.remove(id)
+    fun clearFinishedTransfers() = TransferManager.clearFinished()
+
+    /** Runs a Rust job from the network layer behind the same progress dialog as local operations. */
+    private fun runRemoteJob(profileId: String, title: String, start: () -> Long, onDone: suspend (OpProgress) -> Unit) {
+        if (_state.value.op != null) {
+            showMessage("Another operation is still running")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(op = OpUi(title, OpProgress())) }
+            var last = OpProgress()
+            try {
+                val id = withContext(Dispatchers.IO) { start() }
+                if (id < 0) throw IOException("Could not start the operation")
+                val job = FileJob(id, RustBackend)
+                activeJob = job
+                job.progress().collect { p ->
+                    last = p
+                    _state.update { it.copy(op = OpUi(title, p)) }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                last = last.copy(finished = true, errors = last.errors + (e.message ?: e.toString()))
+            }
+            activeJob = null
+            _state.update { it.copy(op = null) }
+            val issue = last.errors.firstNotNullOfOrNull { parseHostKeyIssue(it) }
+            if (issue != null) {
+                _state.update { it.copy(trust = TrustPrompt(profileId, issue)) }
+                return@launch
+            }
+            onDone(last)
+        }
+    }
+
+    private fun deleteOnServer(ids: List<String>) {
+        val pid = NetId.profileOf(ids.first()) ?: return
+        val profile = ProfileStore.find(pid) ?: run {
+            showMessage("This connection was deleted")
+            return
+        }
+        val n = ids.size
+        runRemoteJob(
+            pid, "Deleting $n item${if (n == 1) "" else "s"}",
+            start = { RustEngine.netStartDelete(ProfileStore.wire(profile), EngineCodec.joinPaths(ids.map { NetId.pathOf(it) })) },
+        ) { last ->
+            refreshAllTabs()
+            when {
+                last.cancelled -> showMessage("Cancelled")
+                last.errors.isNotEmpty() ->
+                    _state.update { it.copy(dialog = DialogState.Report("Some items failed", last.errors.map { e -> "✗ $e" })) }
+                else -> showMessage("Deleted $n item${if (n == 1) "" else "s"}")
+            }
+        }
+    }
+
+    /** Downloads a server file to the app's cache, then opens it like any local file. */
+    private fun openRemoteFile(entry: StorageEntry) {
+        val pid = NetId.profileOf(entry.id) ?: return
+        val profile = ProfileStore.find(pid) ?: return
+        val dir = File(getApplication<Application>().cacheDir, "remote").apply {
+            mkdirs()
+            listFiles()?.forEach { it.deleteRecursively() }
+        }
+        runRemoteJob(
+            pid, "Downloading ${entry.name}",
+            start = {
+                RustEngine.netStartDownload(
+                    ProfileStore.wire(profile), EngineCodec.joinPaths(listOf(NetId.pathOf(entry.id))), dir.path, ConflictPolicy.REPLACE.code,
+                )
+            },
+        ) { last ->
+            when {
+                last.cancelled -> showMessage("Cancelled")
+                last.errors.isNotEmpty() ->
+                    _state.update { it.copy(dialog = DialogState.Report("Could not download the file", last.errors.map { e -> "✗ $e" })) }
+                else -> openAny(File(dir, entry.name).path)
+            }
+        }
+    }
+
     // ---- preferences ----------------------------------------------------------------------
 
     fun setViewMode(m: ViewMode) { viewModelScope.launch { repo.setViewMode(m) } }
     fun setGridSize(n: Int) { viewModelScope.launch { repo.setGridSize(n) } }
     fun setSort(s: SortSpec) { viewModelScope.launch { repo.setSort(s) } }
     fun setShowHidden(v: Boolean) { viewModelScope.launch { repo.setShowHidden(v) } }
-    fun toggleFavourite(path: String) { viewModelScope.launch { repo.toggleFavourite(path) } }
+    fun toggleFavourite(path: String) {
+        if (NetId.isNet(path)) {
+            showMessage("Favourites are for folders on this device")
+            return
+        }
+        viewModelScope.launch { repo.toggleFavourite(path) }
+    }
     fun clearRecents() { viewModelScope.launch { repo.clearRecents() } }
 
     // ---- messages -------------------------------------------------------------------------

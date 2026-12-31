@@ -85,6 +85,10 @@ impl OpCtl {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
+    /// Used by jobs that are not driven by [`run_ext`] (network transfers).
+    pub fn mark_finished(&self) {
+        self.finished.store(true, Relaxed);
+    }
     pub fn is_finished(&self) -> bool {
         self.finished.load(Relaxed)
     }

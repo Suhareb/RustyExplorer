@@ -6,7 +6,7 @@ breadcrumb bar) adapted for touch. License: MIT.
 
 <p align="center"><img src="assets/icon.png" width="96" alt="Rusty Explorer icon"></p>
 
-**Status: Phase 4 (Shizuku) plus self-update.** Everything listed under "What works" is implemented; everything
+**Status: Phase 5 (network storage and transfers), on top of Shizuku and self-update.** Everything listed under "What works" is implemented; everything
 else in the roadmap is not, and the app has no buttons for it.
 
 ## What works
@@ -45,11 +45,25 @@ else in the roadmap is not, and the app has no buttons for it.
   Archives, search and hashing are not available inside restricted folders yet.
 - **Self-update:** checks the latest GitHub release (automatically at most twice a day, or on demand), downloads the APK over HTTPS,
   verifies it is this app, newer, and signed with the same key, then hands it to Android's installer, which asks you to confirm.
+- **Network storage:** SMB (2/3), SFTP, FTP and WebDAV (HTTP or HTTPS), all implemented in the Rust engine.
+  Browse servers in tabs like local folders; make folders, rename and delete there; open files (downloaded to the cache first).
+  Copy in one tab and paste in the other to **upload or download whole folders**, keeping the structure, with Replace / Keep both / Skip,
+  or choose **As ZIP** to compress local items and upload one archive. A "move" deletes the originals only after the whole transfer succeeded.
+  Passwords are encrypted with an Android Keystore key. SFTP checks the server's key: the first connection shows its fingerprint for you to
+  approve, and a changed key is flagged as a possible attack.
+- **Transfers screen:** active, queued, paused, finished and failed transfers with progress, speed, time left, pause / resume / cancel / retry.
+  They run in a foreground service with a notification, at most two at a time, and survive the app being killed (interrupted ones come back Paused).
+  Partial files are kept so a transfer continues where it stopped: downloads on every protocol, uploads on SFTP, SMB and FTP (WebDAV uploads restart).
 - **Layout:** navigation drawer on phones, permanent sidebar from 840 dp wide.
 - **Storage providers:** Direct (Rust, needs "All files access"), SAF (read-only browsing of a folder you grant) and Shizuku.
 
 Not yet implemented: dual-pane and a side preview panel on tablets, trash/undo, file operations inside SAF folders,
-network storage (SMB/FTP/SFTP/WebDAV), folder upload and the Transfers screen, theme settings, dynamic colour, Material 3 Expressive components.
+FTPS (encrypted FTP), key-based SFTP login, copying directly between two servers, search/ZIP/hashing on servers, theme settings,
+dynamic colour, Material 3 Expressive components. Plain FTP and HTTP WebDAV are not encrypted and the app says so when you add them.
+
+How the network code was checked: the Rust clients are tested against real servers (pyftpdlib, an asyncssh SFTP server, WsgiDAV, and Samba) for
+listing, folder upload and download, conflict policies, resume, rename, delete, cancel and wrong-password handling. HTTPS for WebDAV and SMB against Windows
+servers were not exercised. Run them yourself with `RUSTY_NET_TESTS=1 cargo test` once servers are listening on the ports used in `rust-engine/tests/net_servers.rs`.
 
 ## Permissions
 
@@ -131,4 +145,5 @@ Files created in `Android/data` through Shizuku belong to Shizuku's user (adb sh
 | AndroidX DataStore | Apache-2.0 |
 | Shizuku API and provider | Apache-2.0 |
 | zip, tar, flate2, sevenz-rust (Rust crates, pure Rust) | MIT / Apache-2.0 |
+| suppaftp, russh, russh-sftp, smb, rustls, tokio, quick-xml, webpki-roots (Rust crates) | MIT / Apache-2.0 (webpki-roots: CDLA-Permissive-2.0 / MPL-2.0) |
 | tempfile (Rust dev-dependency) | MIT / Apache-2.0 |

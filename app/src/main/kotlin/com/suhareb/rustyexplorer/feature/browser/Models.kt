@@ -7,11 +7,13 @@ import com.suhareb.rustyexplorer.core.filesystem.DupeGroup
 import com.suhareb.rustyexplorer.core.filesystem.OpProgress
 import com.suhareb.rustyexplorer.core.storage.DirectStorageProvider
 import com.suhareb.rustyexplorer.core.storage.StorageEntry
+import com.suhareb.rustyexplorer.core.network.ConnectionProfile
+import com.suhareb.rustyexplorer.core.network.HostKeyIssue
 import com.suhareb.rustyexplorer.core.update.ReleaseInfo
 import com.suhareb.rustyexplorer.data.StorageRoot
 import com.suhareb.rustyexplorer.shizuku.ShizukuState
 
-enum class Destination { HOME, BROWSE, RECENT, ANALYZER, DUPLICATES, SETTINGS }
+enum class Destination { HOME, BROWSE, RECENT, ANALYZER, DUPLICATES, NETWORK, TRANSFERS, SETTINGS }
 
 enum class ViewMode { LIST, GRID }
 
@@ -54,10 +56,17 @@ data class TabState(
     val selection: Set<String> = emptySet(),
 ) {
     val location: String get() = crumbs.last().location
-    val canModify: Boolean get() = providerId == DirectStorageProvider.ID
+    /** Browsing a server (SMB, FTP, SFTP, WebDAV) instead of local storage. */
+    val isRemote: Boolean get() = providerId.startsWith(REMOTE_PREFIX)
+    val canModify: Boolean get() = providerId == DirectStorageProvider.ID || isRemote
     val title: String
         get() = search?.let { it.label ?: "Search" } ?: crumbs.last().label
 }
+
+/** Remote tabs use the provider id `net:<profileId>`. */
+const val REMOTE_PREFIX = "net:"
+
+data class TrustPrompt(val profileId: String, val issue: HostKeyIssue)
 
 data class Clipboard(val paths: List<String>, val move: Boolean)
 
@@ -74,12 +83,15 @@ sealed interface DialogState {
     data class Report(val title: String, val lines: List<String>) : DialogState
     data class Zip(val paths: List<String>, val suggestedName: String) : DialogState
     data class BulkRename(val paths: List<String>) : DialogState
+    /** Add (null) or edit a saved server connection. */
+    data class Connection(val profile: ConnectionProfile?) : DialogState
 }
 
 sealed interface UiEffect {
     data class OpenFile(val path: String) : UiEffect
     data class Share(val paths: List<String>) : UiEffect
     data object RequestInstallPermission : UiEffect
+    data object RequestNotifications : UiEffect
 }
 
 data class ExplorerState(
@@ -100,6 +112,9 @@ data class ExplorerState(
     val shizuku: ShizukuState = ShizukuState(),
     val update: UpdateUiState = UpdateUiState(),
     val engineVersion: String? = null,
+    val connections: List<ConnectionProfile> = emptyList(),
+    val activeTransfers: Int = 0,
+    val trust: TrustPrompt? = null,
 ) {
     val tab: TabState? get() = tabs.getOrNull(activeTab)
 }

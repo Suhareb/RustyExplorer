@@ -2,6 +2,7 @@ package com.suhareb.rustyexplorer.feature.browser
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -9,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -96,11 +98,19 @@ fun ExplorerScreen(vm: ExplorerViewModel = viewModel()) {
         if (uri != null) vm.openSaf(uri)
     }
 
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     LaunchedEffect(Unit) {
         vm.effects.collect { e ->
             when (e) {
                 is UiEffect.OpenFile -> if (!openWithOtherApp(context, e.path)) vm.showMessage("No app can open this file")
                 is UiEffect.Share -> if (!shareFiles(context, e.paths)) vm.showMessage("Could not share these files")
+                UiEffect.RequestNotifications ->
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 UiEffect.RequestInstallPermission -> context.startActivity(
                     Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
                 )
@@ -149,6 +159,8 @@ fun ExplorerScreen(vm: ExplorerViewModel = viewModel()) {
                     Destination.RECENT -> RecentScreen(state, vm, compact, openMenu)
                     Destination.ANALYZER -> AnalyzerScreen(state, vm, compact, openMenu)
                     Destination.DUPLICATES -> DuplicatesScreen(state, vm, compact, openMenu)
+                    Destination.NETWORK -> NetworkScreen(state, vm, compact, openMenu)
+                    Destination.TRANSFERS -> TransfersScreen(vm, compact, openMenu)
                     Destination.SETTINGS -> SettingsScreen(state, prefs, vm, compact, openMenu)
                 }
                 state.archive?.let { ArchiveScreen(it, vm) }
@@ -198,6 +210,12 @@ private fun SidebarContent(
         NavItem(R.drawable.ic_history, "Recent", state.destination == Destination.RECENT) { onDestination(Destination.RECENT) }
         NavItem(R.drawable.ic_analytics, "Storage analysis", state.destination == Destination.ANALYZER) { onDestination(Destination.ANALYZER) }
         NavItem(R.drawable.ic_copy, "Duplicate finder", state.destination == Destination.DUPLICATES) { onDestination(Destination.DUPLICATES) }
+        NavItem(R.drawable.ic_cloud, "Network", state.destination == Destination.NETWORK) { onDestination(Destination.NETWORK) }
+        NavItem(
+            R.drawable.ic_swap,
+            if (state.activeTransfers > 0) "Transfers (${state.activeTransfers})" else "Transfers",
+            state.destination == Destination.TRANSFERS,
+        ) { onDestination(Destination.TRANSFERS) }
         NavItem(R.drawable.ic_settings, "Settings", state.destination == Destination.SETTINGS) { onDestination(Destination.SETTINGS) }
         HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
         SidebarLabel("Locations")
