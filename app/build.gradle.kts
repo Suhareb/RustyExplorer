@@ -20,8 +20,8 @@ android {
         targetSdk = 35
         // CI sets these so each GitHub release has a higher version than the last (the in-app updater compares them).
         // Local builds keep your values.
-        versionCode = System.getenv("RUSTY_VERSION_CODE")?.toIntOrNull() ?: 2
-        versionName = System.getenv("RUSTY_VERSION_NAME") ?: "1.02"
+        versionCode = System.getenv("RUSTY_VERSION_CODE")?.toIntOrNull() ?: 3
+        versionName = System.getenv("RUSTY_VERSION_NAME") ?: "1.03"
         // GitHub Actions provides GITHUB_REPOSITORY ("owner/name"); the updater uses it unless you override it in Settings.
         buildConfigField("String", "UPDATE_REPO", "\"${System.getenv("GITHUB_REPOSITORY") ?: ""}\"")
         ndk { abiFilters += rustAbis }
